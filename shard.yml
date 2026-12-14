@@ -1,0 +1,25 @@
+name: querious-http-api
+version: 0.1.0
+authors:
+  - Stephen Belanger
+description: |
+  HTTP, Server-Sent Events (SSE), and WebSocket query & streaming SQL API server
+  (JSON, NDJSON, CSV, Apache Arrow IPC Stream, live EMIT CHANGES deltas, and Prometheus /metrics) for Querious.
+crystal: '>= 1.22.0'
+license: MIT
+dependencies:
+  querious-engine:
+    github: querious-cr/engine
+    branch: main
+  querious-metrics:
+    github: querious-cr/metrics
+    branch: main
+  querious-connectors:
+    github: querious-cr/connectors
+    branch: main
+  querious-arrow-ipc:
+    github: querious-cr/arrow-ipc
+    branch: main
+  querious-otel:
+    github: querious-cr/otel
+    branch: main
