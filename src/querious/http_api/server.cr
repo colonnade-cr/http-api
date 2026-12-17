@@ -2,6 +2,7 @@ require "crypto/subtle"
 require "http/server"
 require "http/web_socket"
 require "json"
+require "openssl"
 require "socket"
 require "querious-engine"
 require "querious-metrics"
@@ -19,49 +20,6 @@ module Querious
       Ndjson
       Csv
       ArrowStream
-    end
-
-    # Lightweight adapter wrapping an already-materialized array of `RecordBatch`es
-    # as a `RecordBatchStream` for streaming writers such as `IOFormat::CsvWriter`.
-    #
-    # Transfers ownership of each yielded batch to the consumer; any unconsumed
-    # batches are deterministically released on `#close`.
-    private class BatchArrayStream < RecordBatchStream
-      getter schema : Columnar::Schema
-
-      @batches : Array(Columnar::RecordBatch?)
-      @index = 0
-      @closed = false
-
-      def initialize(@schema : Columnar::Schema, batches : Array(Columnar::RecordBatch))
-        @batches = Array(Columnar::RecordBatch?).new(batches.size) { |i| batches[i] }
-      end
-
-      def next_message : StreamMessage
-        return EndOfStream.new if @closed
-
-        while @index < @batches.size
-          batch = @batches[@index]
-          @batches[@index] = nil
-          @index += 1
-          return batch if batch
-        end
-
-        @closed = true
-        EndOfStream.new
-      end
-
-      def close : Nil
-        return if @closed
-        @closed = true
-        while @index < @batches.size
-          if batch = @batches[@index]
-            @batches[@index] = nil
-            batch.release
-          end
-          @index += 1
-        end
-      end
     end
 
     # Tracks an active SSE or WebSocket streaming query so `#stop` can cancel and
@@ -85,30 +43,49 @@ module Querious
       end
     end
 
-    # HTTP, Server-Sent Events (SSE), and WebSocket Query & Streaming SQL API Server
-    # with built-in Prometheus `/metrics` exposition over Crystal stdlib `HTTP::Server`.
+    # Hardened HTTP, Server-Sent Events (SSE), WebSocket, and Prometheus/Grafana
+    # Query & Streaming SQL API Server over Crystal stdlib `HTTP::Server`.
     #
     # Endpoints:
     # - `GET /health` -> `200 OK` JSON status & version
     # - `GET /v1/tables` -> `200 OK` JSON catalog/schema/table & column listing
-    # - `GET /metrics` -> `200 OK` Prometheus text exposition (`0.0.4`)
-    # - `POST /v1/sql` -> executes SQL (JSON, NDJSON, CSV, or Apache Arrow IPC Stream)
-    # - `GET /v1/stream?sql=...` -> Server-Sent Events live rows / `EMIT CHANGES` deltas
-    # - `GET /v1/ws?sql=...` -> WebSocket live rows / `EMIT CHANGES` deltas
+    # - `GET /metrics` -> `200 OK` Prometheus text exposition (`0.0.4`) + optional `UsageMeter`
+    # - `POST /v1/sql` -> streams SQL results (JSON, NDJSON, CSV, Apache Arrow IPC Stream) chunk-by-chunk
+    # - `GET /v1/stream?sql=...` -> SSE live rows / `EMIT CHANGES` deltas with `id:` / `Last-Event-ID` cursor resume & `: keepalive`
+    # - `GET /v1/ws?sql=...` -> WebSocket live rows / `EMIT CHANGES` deltas with ping/pong heartbeats
+    # - `GET|POST /api/v1/query`, `/api/v1/query_range`, `/api/v1/labels`, `/api/v1/label/:name/values`, `/api/v1/series` -> PromQL/Grafana API
+    # - `POST /api/v1/write` -> Prometheus Remote-Write (Snappy Protobuf) ingestion
     class Server
+      DEFAULT_MAX_BODY_BYTES         = 16_i64 * 1024_i64 * 1024_i64
+      DEFAULT_MAX_DECOMPRESSED_BYTES = 64_i64 * 1024_i64 * 1024_i64
+
       getter session : Querious::Session
       getter host : String
       getter registry : Metrics::QueryRegistry
       getter auth_token : String?
+      getter auth_provider : Security::AuthProvider?
+      getter quota_enforcer : Security::QuotaEnforcer?
+      getter usage_meter : Security::UsageMeter?
+      getter ssl_context : OpenSSL::SSL::Context::Server?
+      getter max_body_bytes : Int64
+      getter max_decompressed_bytes : Int64
+      getter query_timeout : Time::Span?
+      getter sse_keepalive_interval : Time::Span
+      getter ws_ping_interval : Time::Span
+      getter metrics_table : String
+      getter otel_hub : Otel::OtelIngestHub?
+      getter series_store : Otel::SeriesStore?
 
       @configured_port : Int32
       @bound_port : Int32 = 0
       @server : HTTP::Server? = nil
       @ws_handler : HTTP::WebSocketHandler? = nil
+      @promql_handler : Otel::PromQL::HttpApiHandler
       @running = Atomic(Bool).new(false)
       @stopped = Atomic(Bool).new(false)
       @active_mutex = Mutex.new
       @active_streams = [] of ActiveStream
+      @query_seq = Atomic(Int64).new(0_i64)
 
       def initialize(
         @session : Querious::Session,
@@ -116,25 +93,46 @@ module Querious
         port : Int32 = 0,
         @registry : Metrics::QueryRegistry = Metrics::QueryRegistry.new,
         @auth_token : String? = nil,
+        @auth_provider : Security::AuthProvider? = nil,
+        @quota_enforcer : Security::QuotaEnforcer? = nil,
+        @usage_meter : Security::UsageMeter? = nil,
+        @ssl_context : OpenSSL::SSL::Context::Server? = nil,
+        @max_body_bytes : Int64 = DEFAULT_MAX_BODY_BYTES,
+        @max_decompressed_bytes : Int64 = DEFAULT_MAX_DECOMPRESSED_BYTES,
+        @query_timeout : Time::Span? = nil,
+        @sse_keepalive_interval : Time::Span = 15.seconds,
+        @ws_ping_interval : Time::Span = 15.seconds,
+        @metrics_table : String = "otel_metrics",
+        @otel_hub : Otel::OtelIngestHub? = nil,
+        @series_store : Otel::SeriesStore? = nil,
       )
         @configured_port = port
+        prom_engine = Otel::PromQL::Engine.new(
+          @session,
+          metrics_table: @metrics_table,
+          series_store: @series_store || @otel_hub.try(&.series_store),
+        )
+        @promql_handler = Otel::PromQL::HttpApiHandler.new(prom_engine)
       end
 
       def port : Int32
         @bound_port > 0 ? @bound_port : @configured_port
       end
 
+      def scheme : String
+        @ssl_context ? "https" : "http"
+      end
+
       def base_url : String
-        "http://#{@host}:#{port}"
+        "#{scheme}://#{@host}:#{port}"
       end
 
       def running? : Bool
         @running.get && !@stopped.get
       end
 
-      # Binds the HTTP listener synchronously so `#port` and `#base_url` are
+      # Binds the HTTP/HTTPS listener synchronously so `#port` and `#base_url` are
       # immediately known, then spawns the accept loop in a background fiber.
-      # Returns the bound TCP port.
       def start : Int32
         return port if @running.swap(true)
         @stopped.set(false)
@@ -147,7 +145,11 @@ module Querious
           handle_request(context)
         end
 
-        address = server.bind_tcp(@host, @configured_port)
+        address = if ssl = @ssl_context
+                    server.bind_tls(@host, @configured_port, ssl)
+                  else
+                    server.bind_tcp(@host, @configured_port)
+                  end
         @bound_port = address.port
         @server = server
 
@@ -166,7 +168,6 @@ module Querious
 
       # Stops the HTTP server cleanly, cancels all active streaming queries,
       # and waits for their deterministic off-GC buffer cleanup to complete.
-      # Safe to call multiple times.
       def stop : Nil
         return if @stopped.swap(true)
         @running.set(false)
@@ -182,8 +183,6 @@ module Querious
         streams = @active_mutex.synchronize { @active_streams.dup }
         streams.each(&.cancel)
 
-        # Wait briefly for every active streaming handler to run its `ensure` block
-        # and release all off-GC RecordBatches.
         streams.each do |active|
           select
           when active.done.receive?
@@ -215,12 +214,28 @@ module Querious
           return
         end
 
-        # Optional Bearer token authentication for all API & metrics endpoints
-        unless authorized?(req)
+        # Determine required role (Ingest for /api/v1/write, Query for all read/SQL endpoints)
+        required_role = path == "/api/v1/write" ? Security::Role::Ingest : Security::Role::Query
+
+        tenant_ctx : Security::TenantContext? = nil
+        if provider = @auth_provider
+          begin
+            tenant_ctx = provider.authenticate_http(req.headers, required_role)
+          rescue ex : Security::AuthenticationError
+            res.headers["WWW-Authenticate"] = "Bearer"
+            write_json_error(res, HTTP::Status::UNAUTHORIZED, ex.message || "Unauthorized")
+            return
+          rescue ex : Security::AuthorizationError
+            write_json_error(res, HTTP::Status::FORBIDDEN, ex.message || "Forbidden")
+            return
+          end
+        elsif !authorized_legacy?(req)
           res.headers["WWW-Authenticate"] = "Bearer"
           write_json_error(res, HTTP::Status::UNAUTHORIZED, "Unauthorized")
           return
         end
+
+        tenant_id = tenant_ctx ? tenant_ctx.tenant_id : "default"
 
         case path
         when "/v1/tables"
@@ -240,25 +255,35 @@ module Querious
             write_json_error(res, HTTP::Status::METHOD_NOT_ALLOWED, "Method Not Allowed")
             return
           end
-          handle_sql(req, res)
+          handle_sql(req, res, tenant_id)
         when "/v1/stream"
           unless method == "GET"
             write_json_error(res, HTTP::Status::METHOD_NOT_ALLOWED, "Method Not Allowed")
             return
           end
-          handle_sse_stream(req, res)
+          handle_sse_stream(req, res, tenant_id)
         when "/v1/ws"
           unless method == "GET"
             write_json_error(res, HTTP::Status::METHOD_NOT_ALLOWED, "Method Not Allowed")
             return
           end
           handle_ws_upgrade(context)
+        when "/api/v1/write"
+          unless method == "POST"
+            write_json_error(res, HTTP::Status::METHOD_NOT_ALLOWED, "Method Not Allowed")
+            return
+          end
+          handle_prom_remote_write(req, res, tenant_id)
         else
-          write_json_error(res, HTTP::Status::NOT_FOUND, "Not Found")
+          if path.starts_with?("/api/v1/")
+            handle_promql_api(req, res, tenant_id)
+          else
+            write_json_error(res, HTTP::Status::NOT_FOUND, "Not Found")
+          end
         end
       end
 
-      private def authorized?(req : HTTP::Request) : Bool
+      private def authorized_legacy?(req : HTTP::Request) : Bool
         expected = @auth_token
         return true unless expected
 
@@ -314,18 +339,25 @@ module Querious
       private def handle_metrics(res : HTTP::Server::Response) : Nil
         res.status = HTTP::Status::OK
         res.content_type = "text/plain; version=0.0.4"
-        res.print(Otel::PrometheusExporter.render(@registry, @session.memory_pool))
+        body = Otel::PrometheusExporter.render(@registry, @session.memory_pool)
+        if meter = @usage_meter
+          body += meter.to_prometheus
+        end
+        res.print(body)
       end
 
-      private def handle_sql(req : HTTP::Request, res : HTTP::Server::Response) : Nil
-        raw_body = if io = req.body
-                     io.gets_to_end
-                   else
-                     ""
-                   end
+      private def handle_sql(req : HTTP::Request, res : HTTP::Server::Response, tenant_id : String) : Nil
+        raw_bytes = begin
+          read_bounded_body(req)
+        rescue ex : Otel::PayloadTooLargeError
+          write_json_error(res, HTTP::Status::PAYLOAD_TOO_LARGE, ex.message || "Request body too large")
+          return
+        end
+        raw_body = String.new(raw_bytes)
 
         sql : String? = nil
         body_format : String? = nil
+        req_timeout_ms : Int64? = nil
 
         content_type = (req.headers["Content-Type"]? || "").split(';', 2)[0].strip.downcase
         trimmed = raw_body.strip
@@ -341,6 +373,9 @@ module Querious
             sql = sql_any ? sql_any.as_s? : nil
             if fmt_any = obj["format"]?
               body_format = fmt_any.as_s?
+            end
+            if to_any = obj["timeout_ms"]?
+              req_timeout_ms = to_any.as_i64?
             end
           rescue ex : JSON::ParseException
             if content_type == "application/json"
@@ -367,74 +402,188 @@ module Querious
           return
         end
 
-        batches : Array(Columnar::RecordBatch)? = nil
-        begin
-          result_batches, _explain, _rec = @registry.execute_with_metrics(@session, query)
-          batches = result_batches
+        if qs_to = req.query_params["timeout_ms"]?.try(&.to_i64?)
+          req_timeout_ms ||= qs_to
+        end
+        effective_timeout = resolve_timeout(req_timeout_ms)
+        cancellation = CancellationToken.new(effective_timeout)
 
-          schema = if !result_batches.empty?
-                     result_batches[0].schema
-                   else
-                     @session.sql(query).schema
-                   end
+        # Acquire query concurrency slot if QuotaEnforcer is configured
+        permit : Security::QueryPermit? = nil
+        if qe = @quota_enforcer
+          begin
+            permit = qe.acquire_query_slot!(tenant_id)
+          rescue ex : Security::QuotaExceededError
+            res.headers["Retry-After"] = ex.retry_after_seconds.to_s
+            write_json_error(res, HTTP::Status::TOO_MANY_REQUESTS, ex.message || "Too Many Requests")
+            return
+          end
+        end
+
+        seq = @query_seq.add(1_i64) + 1_i64
+        query_id = "http-q-#{seq}"
+        started_at_ns = Time.utc.to_unix_ns.to_i64
+        t0 = Time.instant
+        instrumented : Metrics::InstrumentedExec? = nil
+        headers_sent = false
+        stream : RecordBatchStream? = nil
+
+        begin
+          # Plan & build physical execution plan BEFORE sending 200 OK headers
+          logical = @session.sql(query)
+          phys = @session.create_physical_plan(logical)
+          if phys.output_partitions > 1
+            phys = Physical::CoalescePartitionsExec.new(phys)
+          end
+          inst = Metrics::InstrumentedExec.wrap(phys)
+          instrumented = inst
+
+          ctx = TaskContext.new(
+            @session.runtime_env,
+            cancellation,
+            max_groups: @session.config.max_groups,
+            query_timeout: effective_timeout || @session.config.query_timeout,
+            disk_manager: @session.runtime_env.disk_manager,
+            spill_memory_budget: @session.config.spill_memory_budget || @session.runtime_env.spill_memory_budget,
+          )
+          exec_stream = inst.execute(0, ctx)
+          stream = exec_stream
+          schema = exec_stream.schema
+
+          # Stream response directly chunk-by-chunk to `res` without buffering full results!
+          output_rows = 0_i64
+          scanned_bytes = 0_i64
 
           case format
-          when OutputFormat::Json
-            payload = String.build do |io|
-              write_sql_json(io, schema, result_batches)
-            end
-            res.status = HTTP::Status::OK
-            res.content_type = "application/json"
-            res.print(payload)
           when OutputFormat::Ndjson
-            payload = String.build do |io|
-              result_batches.each do |batch|
-                Connectors::NdjsonCodec.write_batch(io, batch)
-              end
-            end
             res.status = HTTP::Status::OK
             res.content_type = "application/x-ndjson"
-            res.print(payload)
-          when OutputFormat::Csv
-            # Transfer batch ownership into BatchArrayStream so CsvWriter releases each
-            # batch deterministically as it streams; clear local reference to avoid double-release.
-            batch_stream = BatchArrayStream.new(schema, result_batches)
-            batches = nil
-            payload = begin
-              String.build do |io|
-                IOFormat::CsvWriter.write_stream(batch_stream, io)
+            headers_sent = true
+            exec_stream.each_batch do |batch|
+              begin
+                cancellation.check!
+                batch_bytes = estimate_batch_bytes(batch)
+                scanned_bytes += batch_bytes
+                enforce_query_budgets!(tenant_id, scanned_bytes)
+                output_rows += batch.row_count.to_i64
+                Connectors::NdjsonCodec.write_batch(res, batch)
+                res.flush
+              ensure
+                batch.release
               end
-            ensure
-              batch_stream.close
             end
+          when OutputFormat::Csv
             res.status = HTTP::Status::OK
             res.content_type = "text/csv"
-            res.print(payload)
+            headers_sent = true
+            output_rows = IOFormat::CsvWriter.write_stream(exec_stream, res)
+            res.flush
           when OutputFormat::ArrowStream
-            bytes = ArrowIpc::StreamWriter.encode_stream(schema, result_batches, @session.memory_pool)
             res.status = HTTP::Status::OK
             res.content_type = "application/vnd.apache.arrow.stream"
-            res.content_length = bytes.size.to_i64
-            res.write(bytes)
+            headers_sent = true
+            writer = ArrowIpc::StreamWriter.new(res, schema, @session.memory_pool)
+            writer.write_schema(schema)
+            res.flush
+            exec_stream.each_batch do |batch|
+              begin
+                cancellation.check!
+                batch_bytes = estimate_batch_bytes(batch)
+                scanned_bytes += batch_bytes
+                enforce_query_budgets!(tenant_id, scanned_bytes)
+                output_rows += batch.row_count.to_i64
+                writer.write_batch(batch)
+                res.flush
+              ensure
+                batch.release
+              end
+            end
+            writer.finish
+            res.flush
+          when OutputFormat::Json
+            res.status = HTTP::Status::OK
+            res.content_type = "application/json"
+            headers_sent = true
+            JSON.build(res) do |json|
+              json.object do
+                json.field "schema" do
+                  write_schema_json(json, schema)
+                end
+                json.field "rows" do
+                  json.array do
+                    exec_stream.each_batch do |batch|
+                      begin
+                        cancellation.check!
+                        batch_bytes = estimate_batch_bytes(batch)
+                        scanned_bytes += batch_bytes
+                        enforce_query_budgets!(tenant_id, scanned_bytes)
+                        output_rows += batch.row_count.to_i64
+                        each_logical_row(batch) do |r|
+                          write_row_object(json, batch, r)
+                        end
+                      ensure
+                        batch.release
+                      end
+                    end
+                  end
+                end
+                json.field "row_count", output_rows
+              end
+            end
+            res.flush
+          end
+
+          duration_ns = Metrics.elapsed_ns(t0)
+          snapshots = inst.collect_snapshots
+          peak_mem = snapshots.max_of?(&.peak_memory_bytes) || @session.memory_pool.used_bytes
+          @registry.record(
+            Metrics::QueryRecord.new(
+              query_id: query_id,
+              sql: query,
+              state: cancellation.cancelled? ? "cancelled" : "completed",
+              started_at_ns: started_at_ns,
+              duration_ns: duration_ns,
+              output_rows: output_rows,
+              peak_memory_bytes: peak_mem,
+              plan_summary: inst.explain_analyze,
+            ),
+            snapshots,
+          )
+          @usage_meter.try(&.record_query(tenant_id, queried_bytes: scanned_bytes))
+        rescue ex : QueryTimeoutError
+          record_failed_query(query_id, query, started_at_ns, t0, instrumented)
+          unless headers_sent
+            write_json_error(res, HTTP::Status::REQUEST_TIMEOUT, ex.message || "Query timed out")
+          end
+        rescue ex : Security::QuotaExceededError
+          record_failed_query(query_id, query, started_at_ns, t0, instrumented)
+          unless headers_sent
+            res.headers["Retry-After"] = ex.retry_after_seconds.to_s
+            write_json_error(res, HTTP::Status::TOO_MANY_REQUESTS, ex.message || "Quota exceeded")
           end
         rescue ex : Querious::Error | ArgumentError | KeyError
-          write_json_error(res, HTTP::Status::BAD_REQUEST, ex.message || ex.class.name)
-        ensure
-          if b = batches
-            b.each(&.release)
-            b.clear
+          record_failed_query(query_id, query, started_at_ns, t0, instrumented)
+          unless headers_sent
+            write_json_error(res, HTTP::Status::BAD_REQUEST, ex.message || ex.class.name)
           end
+        ensure
+          stream.try(&.close)
+          permit.try(&.release)
         end
       end
 
-      private def handle_sse_stream(req : HTTP::Request, res : HTTP::Server::Response) : Nil
+      private def handle_sse_stream(req : HTTP::Request, res : HTTP::Server::Response, tenant_id : String) : Nil
         sql = req.query_params["sql"]?.try(&.strip)
         if sql.nil? || sql.empty?
           write_json_error(res, HTTP::Status::BAD_REQUEST, "Missing sql query parameter")
           return
         end
 
-        cancellation = CancellationToken.new
+        # Last-Event-ID cursor resume (header or query param)
+        last_event_id = (req.headers["Last-Event-ID"]? || req.query_params["last_event_id"]?).try(&.strip.to_i64?) || 0_i64
+
+        effective_timeout = resolve_timeout(req.query_params["timeout_ms"]?.try(&.to_i64?))
+        cancellation = CancellationToken.new(effective_timeout)
         stream = begin
           logical = @session.sql(sql)
           @session.execute_stream(logical, cancellation)
@@ -451,8 +600,35 @@ module Querious
         res.headers["Connection"] = "keep-alive"
         res.headers["X-Accel-Buffering"] = "no"
 
+        write_mutex = Mutex.new
+        keepalive_stop = Channel(Nil).new(1)
+        event_seq = 0_i64
+
+        # Spawn periodic `: keepalive` comment fiber
+        if @sse_keepalive_interval > Time::Span.zero
+          spawn do
+            loop do
+              select
+              when keepalive_stop.receive?
+                break
+              when timeout(@sse_keepalive_interval)
+                break if cancellation.cancelled?
+                begin
+                  write_mutex.synchronize do
+                    res << ": keepalive\n\n"
+                    res.flush
+                  end
+                rescue IO::Error | Socket::Error
+                  cancellation.cancel
+                  break
+                end
+              end
+            end
+          end
+        end
+
         begin
-          res.flush
+          write_mutex.synchronize { res.flush }
 
           stream.each_message do |msg|
             break if cancellation.cancelled?
@@ -460,39 +636,48 @@ module Querious
             case msg
             when Columnar::RecordBatch
               begin
-                write_sse_batch(res, msg)
-                res.flush
+                write_mutex.synchronize do
+                  event_seq = write_sse_batch(res, msg, event_seq, last_event_id)
+                  res.flush
+                end
               ensure
                 msg.release
               end
             when Watermark
               unless msg.max?
-                res << "event: watermark\ndata: {\"timestamp_ns\":" << msg.timestamp << "}\n\n"
-                res.flush
+                write_mutex.synchronize do
+                  res << "event: watermark\ndata: {\"timestamp_ns\":" << msg.timestamp << "}\n\n"
+                  res.flush
+                end
               end
             end
           end
 
           unless cancellation.cancelled?
-            res << "event: done\ndata: {}\n\n"
-            res.flush
+            write_mutex.synchronize do
+              res << "event: done\ndata: {}\n\n"
+              res.flush
+            end
           end
+          @usage_meter.try(&.record_query(tenant_id))
         rescue IO::Error | Socket::Error
-          # HTTP client disconnected: immediately cancel upstream streaming query.
           cancellation.cancel
         rescue ex : Querious::Error | ArgumentError
           unless cancellation.cancelled?
             begin
-              res << "event: error\ndata: "
-              JSON.build(res) do |json|
-                json.object { json.field "error", ex.message || ex.class.name }
+              write_mutex.synchronize do
+                res << "event: error\ndata: "
+                JSON.build(res) do |json|
+                  json.object { json.field "error", ex.message || ex.class.name }
+                end
+                res << "\n\n"
+                res.flush
               end
-              res << "\n\n"
-              res.flush
             rescue IO::Error | Socket::Error
             end
           end
         ensure
+          keepalive_stop.close
           cancellation.cancel
           stream.close
           unregister_active_stream(active)
@@ -525,8 +710,10 @@ module Querious
 
       private def handle_ws_session(ws : HTTP::WebSocket, context : HTTP::Server::Context) : Nil
         sql = context.request.query_params["sql"]?.try(&.strip) || ""
-        cancellation = CancellationToken.new
+        effective_timeout = resolve_timeout(context.request.query_params["timeout_ms"]?.try(&.to_i64?))
+        cancellation = CancellationToken.new(effective_timeout)
         closed = Atomic(Bool).new(false)
+        ping_stop = Channel(Nil).new(1)
 
         stream = begin
           logical = @session.sql(sql)
@@ -542,10 +729,42 @@ module Querious
 
         active = register_active_stream(cancellation, stream)
 
+        # Respond to client pings with pong
+        ws.on_ping do |payload|
+          unless closed.get
+            begin
+              ws.pong(payload)
+            rescue IO::Error | Socket::Error
+            end
+          end
+        end
+
         ws.on_close do
           closed.set(true)
+          ping_stop.close rescue nil
           cancellation.cancel
           stream.close
+        end
+
+        # Periodic server-to-client WebSocket ping heartbeat
+        if @ws_ping_interval > Time::Span.zero
+          spawn do
+            loop do
+              select
+              when ping_stop.receive?
+                break
+              when timeout(@ws_ping_interval)
+                break if closed.get || cancellation.cancelled?
+                begin
+                  ws.ping("keepalive")
+                rescue IO::Error | Socket::Error
+                  closed.set(true)
+                  cancellation.cancel
+                  break
+                end
+              end
+            end
+          end
         end
 
         spawn do
@@ -586,11 +805,149 @@ module Querious
             end
           ensure
             closed.set(true)
+            ping_stop.close rescue nil
             cancellation.cancel
             stream.close
             unregister_active_stream(active)
           end
         end
+      end
+
+      private def handle_promql_api(req : HTTP::Request, res : HTTP::Server::Response, tenant_id : String) : Nil
+        permit : Security::QueryPermit? = nil
+        if qe = @quota_enforcer
+          begin
+            permit = qe.acquire_query_slot!(tenant_id)
+          rescue ex : Security::QuotaExceededError
+            res.headers["Retry-After"] = ex.retry_after_seconds.to_s
+            write_json_error(res, HTTP::Status::TOO_MANY_REQUESTS, ex.message || "Too Many Requests")
+            return
+          end
+        end
+
+        begin
+          cancellation = CancellationToken.new(@query_timeout)
+          handled = @promql_handler.handle?(
+            req,
+            res,
+            tenant_id: @auth_provider ? tenant_id : nil,
+            cancellation: cancellation,
+          )
+          if handled
+            @usage_meter.try(&.record_query(tenant_id))
+          else
+            write_json_error(res, HTTP::Status::NOT_FOUND, "Not Found")
+          end
+        ensure
+          permit.try(&.release)
+        end
+      end
+
+      private def handle_prom_remote_write(req : HTTP::Request, res : HTTP::Server::Response, tenant_id : String) : Nil
+        hub = @otel_hub
+        unless hub
+          write_json_error(res, HTTP::Status::SERVICE_UNAVAILABLE, "Prometheus Remote-Write hub not configured")
+          return
+        end
+
+        raw_bytes = begin
+          read_bounded_body(req)
+        rescue ex : Otel::PayloadTooLargeError
+          write_json_error(res, HTTP::Status::PAYLOAD_TOO_LARGE, ex.message || "Payload too large")
+          return
+        end
+
+        if qe = @quota_enforcer
+          begin
+            qe.check_ingest!(tenant_id, bytes: raw_bytes.size.to_i64)
+          rescue ex : Security::QuotaExceededError
+            res.headers["Retry-After"] = ex.retry_after_seconds.to_s
+            write_json_error(res, HTTP::Status::TOO_MANY_REQUESTS, ex.message || "Quota exceeded")
+            return
+          end
+        end
+
+        enc = (req.headers["Content-Encoding"]? || "snappy").strip.downcase
+        compressed = (enc == "snappy" || enc.empty?)
+
+        begin
+          points = Otel::RemoteWriteCodec.decode(
+            raw_bytes,
+            tenant_id: tenant_id,
+            compressed: compressed,
+            max_decompressed_bytes: @max_decompressed_bytes,
+          )
+          if (qe = @quota_enforcer) && !points.empty?
+            qe.check_ingest!(tenant_id, events: points.size.to_i64)
+          end
+          hub.push_metrics(points)
+          @usage_meter.try(&.record_ingest(tenant_id, bytes: raw_bytes.size.to_i64, datapoints: points.size.to_i64))
+          res.status = HTTP::Status::NO_CONTENT
+        rescue ex : Otel::PayloadTooLargeError
+          write_json_error(res, HTTP::Status::PAYLOAD_TOO_LARGE, ex.message || "Payload too large")
+        rescue ex : Security::QuotaExceededError
+          res.headers["Retry-After"] = ex.retry_after_seconds.to_s
+          write_json_error(res, HTTP::Status::TOO_MANY_REQUESTS, ex.message || "Quota exceeded")
+        rescue ex : Querious::Error
+          write_json_error(res, HTTP::Status::BAD_REQUEST, "Invalid Remote-Write payload: #{ex.message}")
+        end
+      end
+
+      private def read_bounded_body(req : HTTP::Request) : Bytes
+        if cl = req.content_length
+          if @max_body_bytes > 0 && cl > @max_body_bytes
+            raise Otel::PayloadTooLargeError.new("Content-Length #{cl} exceeds limit #{@max_body_bytes}", @max_body_bytes)
+          end
+        end
+        if io = req.body
+          Otel::Compression.read_bounded(io, @max_body_bytes)
+        else
+          Bytes.empty
+        end
+      end
+
+      private def resolve_timeout(req_timeout_ms : Int64?) : Time::Span?
+        if ms = req_timeout_ms
+          return ms.milliseconds if ms > 0
+        end
+        @query_timeout
+      end
+
+      private def enforce_query_budgets!(tenant_id : String, scanned_bytes : Int64) : Nil
+        if qe = @quota_enforcer
+          qe.check_query_scan_bytes!(tenant_id, scanned_bytes)
+          qe.check_query_memory!(tenant_id, @session.memory_pool.used_bytes)
+        end
+      end
+
+      private def estimate_batch_bytes(batch : Columnar::RecordBatch) : Int64
+        batch.row_count.to_i64 * Math.max(batch.schema.size, 1).to_i64 * 8_i64
+      end
+
+      private def record_failed_query(
+        query_id : String,
+        sql : String,
+        started_at_ns : Int64,
+        t0 : Time::Instant,
+        instrumented : Metrics::InstrumentedExec?,
+      ) : Nil
+        duration_ns = Metrics.elapsed_ns(t0)
+        snapshots = instrumented ? instrumented.collect_snapshots : [] of Metrics::MetricsSnapshot
+        peak_mem = snapshots.max_of?(&.peak_memory_bytes) || 0_i64
+        explain_text = instrumented ? instrumented.explain_analyze : ""
+        @registry.record(
+          Metrics::QueryRecord.new(
+            query_id: query_id,
+            sql: sql,
+            state: "failed",
+            started_at_ns: started_at_ns,
+            duration_ns: duration_ns,
+            output_rows: 0_i64,
+            peak_memory_bytes: peak_mem,
+            plan_summary: explain_text,
+          ),
+          snapshots,
+        )
       end
 
       private def register_active_stream(
@@ -666,33 +1023,6 @@ module Querious
         end
       end
 
-      private def write_sql_json(
-        io : IO,
-        schema : Columnar::Schema,
-        batches : Array(Columnar::RecordBatch),
-      ) : Nil
-        total_rows = 0_i64
-        batches.each { |b| total_rows += b.row_count.to_i64 }
-
-        JSON.build(io) do |json|
-          json.object do
-            json.field "schema" do
-              write_schema_json(json, schema)
-            end
-            json.field "rows" do
-              json.array do
-                batches.each do |batch|
-                  each_logical_row(batch) do |r|
-                    write_row_object(json, batch, r)
-                  end
-                end
-              end
-            end
-            json.field "row_count", total_rows
-          end
-        end
-      end
-
       private def write_schema_json(json : JSON::Builder, schema : Columnar::Schema) : Nil
         json.array do
           schema.fields.each do |field|
@@ -705,12 +1035,21 @@ module Querious
         end
       end
 
-      private def write_sse_batch(io : IO, batch : Columnar::RecordBatch) : Nil
+      private def write_sse_batch(
+        io : IO,
+        batch : Columnar::RecordBatch,
+        event_seq : Int64,
+        last_event_id : Int64,
+      ) : Int64
+        seq = event_seq
         each_logical_row(batch) do |r|
-          io << "data: "
+          seq += 1_i64
+          next if seq <= last_event_id
+          io << "id: " << seq << "\ndata: "
           write_changelog_event_json(io, batch, r)
           io << "\n\n"
         end
+        seq
       end
 
       private def send_ws_batch(
