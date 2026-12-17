@@ -22,6 +22,37 @@ module Querious
       ArrowStream
     end
 
+    # Wraps a `RecordBatchStream` with a single already-fetched `RecordBatch` so
+    # HTTP handlers can validate first-batch execution & query budgets before
+    # committing `200 OK` response headers, while guaranteeing deterministic release.
+    private class PrefetchedStream < RecordBatchStream
+      @first : Columnar::RecordBatch?
+      @inner : RecordBatchStream
+
+      def initialize(@first : Columnar::RecordBatch?, @inner : RecordBatchStream)
+      end
+
+      def schema : Columnar::Schema
+        @inner.schema
+      end
+
+      def next_message : StreamMessage
+        if fb = @first
+          @first = nil
+          return fb
+        end
+        @inner.next_message
+      end
+
+      def close : Nil
+        if fb = @first
+          @first = nil
+          fb.release
+        end
+        @inner.close
+      end
+    end
+
     # Tracks an active SSE or WebSocket streaming query so `#stop` can cancel and
     # wait for deterministic cleanup of all off-GC buffers.
     private class ActiveStream
@@ -105,12 +136,14 @@ module Querious
         @metrics_table : String = "otel_metrics",
         @otel_hub : Otel::OtelIngestHub? = nil,
         @series_store : Otel::SeriesStore? = nil,
+        promql_query_runner : Otel::PromQL::Engine::QueryRunner? = nil,
       )
         @configured_port = port
         prom_engine = Otel::PromQL::Engine.new(
           @session,
           metrics_table: @metrics_table,
           series_store: @series_store || @otel_hub.try(&.series_store),
+          query_runner: promql_query_runner,
         )
         @promql_handler = Otel::PromQL::HttpApiHandler.new(prom_engine)
       end
@@ -153,7 +186,7 @@ module Querious
         @bound_port = address.port
         @server = server
 
-        spawn do
+        @session.runtime_env.spawn_work do
           begin
             server.listen
           rescue IO::Error | Socket::Error
@@ -438,6 +471,10 @@ module Querious
           inst = Metrics::InstrumentedExec.wrap(phys)
           instrumented = inst
 
+          quota_cfg = @quota_enforcer.try(&.quota_for(tenant_id))
+          scan_limit = (quota_cfg && quota_cfg.max_query_scan_bytes > 0_i64) ? quota_cfg.max_query_scan_bytes : nil
+          mem_limit = (quota_cfg && quota_cfg.max_query_memory_bytes > 0_i64) ? quota_cfg.max_query_memory_bytes : nil
+
           ctx = TaskContext.new(
             @session.runtime_env,
             cancellation,
@@ -445,10 +482,25 @@ module Querious
             query_timeout: effective_timeout || @session.config.query_timeout,
             disk_manager: @session.runtime_env.disk_manager,
             spill_memory_budget: @session.config.spill_memory_budget || @session.runtime_env.spill_memory_budget,
+            scan_bytes_limit: scan_limit,
+            memory_limit_bytes: mem_limit,
           )
-          exec_stream = inst.execute(0, ctx)
+          raw_stream = inst.execute(0, ctx)
+          stream = raw_stream
+          schema = raw_stream.schema
+
+          # Peek the first batch before committing 200 OK headers so execution
+          # errors, ScanLimitError, MemoryLimitError, and QuotaExceededError return
+          # proper HTTP error status codes (e.g. 429) instead of truncated 200 bodies.
+          first_batch = pull_first_batch(raw_stream)
+          exec_stream = PrefetchedStream.new(first_batch, raw_stream)
           stream = exec_stream
-          schema = exec_stream.schema
+          if fb = first_batch
+            cancellation.check!
+            enforce_query_budgets!(tenant_id, ctx, estimate_batch_bytes(fb))
+          else
+            enforce_query_budgets!(tenant_id, ctx, ctx.scanned_bytes)
+          end
 
           # Stream response directly chunk-by-chunk to `res` without buffering full results!
           output_rows = 0_i64
@@ -464,7 +516,7 @@ module Querious
                 cancellation.check!
                 batch_bytes = estimate_batch_bytes(batch)
                 scanned_bytes += batch_bytes
-                enforce_query_budgets!(tenant_id, scanned_bytes)
+                enforce_query_budgets!(tenant_id, ctx, scanned_bytes)
                 output_rows += batch.row_count.to_i64
                 Connectors::NdjsonCodec.write_batch(res, batch)
                 res.flush
@@ -477,12 +529,13 @@ module Querious
             res.content_type = "text/csv"
             headers_sent = true
             output_rows = IOFormat::CsvWriter.write_stream(exec_stream, res)
+            enforce_query_budgets!(tenant_id, ctx, ctx.scanned_bytes)
             res.flush
           when OutputFormat::ArrowStream
             res.status = HTTP::Status::OK
             res.content_type = "application/vnd.apache.arrow.stream"
             headers_sent = true
-            writer = ArrowIpc::StreamWriter.new(res, schema, @session.memory_pool)
+            writer = ArrowIpc::StreamWriter.new(res, schema, ctx.memory_pool)
             writer.write_schema(schema)
             res.flush
             exec_stream.each_batch do |batch|
@@ -490,7 +543,7 @@ module Querious
                 cancellation.check!
                 batch_bytes = estimate_batch_bytes(batch)
                 scanned_bytes += batch_bytes
-                enforce_query_budgets!(tenant_id, scanned_bytes)
+                enforce_query_budgets!(tenant_id, ctx, scanned_bytes)
                 output_rows += batch.row_count.to_i64
                 writer.write_batch(batch)
                 res.flush
@@ -516,7 +569,7 @@ module Querious
                         cancellation.check!
                         batch_bytes = estimate_batch_bytes(batch)
                         scanned_bytes += batch_bytes
-                        enforce_query_budgets!(tenant_id, scanned_bytes)
+                        enforce_query_budgets!(tenant_id, ctx, scanned_bytes)
                         output_rows += batch.row_count.to_i64
                         each_logical_row(batch) do |r|
                           write_row_object(json, batch, r)
@@ -533,9 +586,12 @@ module Querious
             res.flush
           end
 
+          effective_scanned = Math.max(ctx.scanned_bytes, scanned_bytes)
+          enforce_query_budgets!(tenant_id, ctx, effective_scanned)
+
           duration_ns = Metrics.elapsed_ns(t0)
           snapshots = inst.collect_snapshots
-          peak_mem = snapshots.max_of?(&.peak_memory_bytes) || @session.memory_pool.used_bytes
+          peak_mem = snapshots.max_of?(&.peak_memory_bytes) || (ctx.memory_limit_bytes ? ctx.memory_pool.used_bytes : 0_i64)
           @registry.record(
             Metrics::QueryRecord.new(
               query_id: query_id,
@@ -549,7 +605,7 @@ module Querious
             ),
             snapshots,
           )
-          @usage_meter.try(&.record_query(tenant_id, queried_bytes: scanned_bytes))
+          @usage_meter.try(&.record_query(tenant_id, queried_bytes: effective_scanned))
         rescue ex : QueryTimeoutError
           record_failed_query(query_id, query, started_at_ns, t0, instrumented)
           unless headers_sent
@@ -560,6 +616,16 @@ module Querious
           unless headers_sent
             res.headers["Retry-After"] = ex.retry_after_seconds.to_s
             write_json_error(res, HTTP::Status::TOO_MANY_REQUESTS, ex.message || "Quota exceeded")
+          end
+        rescue ex : ScanLimitError | MemoryLimitError
+          record_failed_query(query_id, query, started_at_ns, t0, instrumented)
+          unless headers_sent
+            if @quota_enforcer
+              res.headers["Retry-After"] = "5"
+              write_json_error(res, HTTP::Status::TOO_MANY_REQUESTS, ex.message || "Query budget exceeded")
+            else
+              write_json_error(res, HTTP::Status::BAD_REQUEST, ex.message || ex.class.name)
+            end
           end
         rescue ex : Querious::Error | ArgumentError | KeyError
           record_failed_query(query_id, query, started_at_ns, t0, instrumented)
@@ -604,9 +670,9 @@ module Querious
         keepalive_stop = Channel(Nil).new(1)
         event_seq = 0_i64
 
-        # Spawn periodic `: keepalive` comment fiber
+        # Spawn periodic `: keepalive` comment fiber on runtime_env execution context
         if @sse_keepalive_interval > Time::Span.zero
-          spawn do
+          @session.runtime_env.spawn_work do
             loop do
               select
               when keepalive_stop.receive?
@@ -748,7 +814,7 @@ module Querious
 
         # Periodic server-to-client WebSocket ping heartbeat
         if @ws_ping_interval > Time::Span.zero
-          spawn do
+          @session.runtime_env.spawn_work do
             loop do
               select
               when ping_stop.receive?
@@ -767,7 +833,7 @@ module Querious
           end
         end
 
-        spawn do
+        @session.runtime_env.spawn_work do
           begin
             stream.each_message do |msg|
               break if closed.get || cancellation.cancelled?
@@ -827,10 +893,11 @@ module Querious
 
         begin
           cancellation = CancellationToken.new(@query_timeout)
+          prom_tenant = @auth_provider ? tenant_id : req.headers["X-Scope-OrgID"]?.try(&.strip).presence
           handled = @promql_handler.handle?(
             req,
             res,
-            tenant_id: @auth_provider ? tenant_id : nil,
+            tenant_id: prom_tenant,
             cancellation: cancellation,
           )
           if handled
@@ -913,10 +980,33 @@ module Querious
         @query_timeout
       end
 
-      private def enforce_query_budgets!(tenant_id : String, scanned_bytes : Int64) : Nil
+      private def enforce_query_budgets!(
+        tenant_id : String,
+        ctx : TaskContext,
+        streamed_bytes : Int64 = 0_i64,
+      ) : Nil
+        ctx.check_memory_limit!
         if qe = @quota_enforcer
-          qe.check_query_scan_bytes!(tenant_id, scanned_bytes)
-          qe.check_query_memory!(tenant_id, @session.memory_pool.used_bytes)
+          effective_scan = Math.max(ctx.scanned_bytes, streamed_bytes)
+          query_mem = ctx.memory_limit_bytes ? ctx.memory_pool.used_bytes : 0_i64
+          qe.check_query_scan_bytes!(tenant_id, effective_scan)
+          qe.check_query_memory!(tenant_id, query_mem)
+        end
+      end
+
+      private def pull_first_batch(stream : RecordBatchStream) : Columnar::RecordBatch?
+        loop do
+          msg = stream.next_message
+          case msg
+          when Columnar::RecordBatch
+            return msg
+          when EndOfStream
+            return nil
+          when StreamError
+            raise msg.exception
+          else
+            # Skip Watermark / CheckpointBarrier
+          end
         end
       end
 

@@ -257,4 +257,148 @@ describe "Hardened Querious::HttpApi::Server" do
       end
     end
   end
+
+  it "isolates multi-tenant PromQL queries via authenticated tenant_id and enforces per-query TaskContext memory & scan-byte budgets" do
+    with_checked_pool do |pool|
+      runtime = Querious::RuntimeEnv.default_parallel(memory_pool: pool)
+      session = Querious::Session.new(runtime)
+      store = Querious::Otel::SeriesStore.new
+
+      auth = Querious::Security::AuthProvider.new
+      auth.add_api_key("acme-tok", "acme", [Querious::Security::Role::Query])
+      auth.add_api_key("beta-tok", "beta", [Querious::Security::Role::Query])
+
+      # Populate multi-tenant metrics table with tenant_id column
+      base_ns = 1_700_000_000_000_000_000_i64
+      metrics_schema = Querious::Columnar::Schema.new([
+        Querious::Columnar::Field.new("time_unix_nano", Querious::Columnar::DataType.int64, nullable: false),
+        Querious::Columnar::Field.new("service_name", Querious::Columnar::DataType.utf8_view, nullable: false),
+        Querious::Columnar::Field.new("name", Querious::Columnar::DataType.utf8_view, nullable: false),
+        Querious::Columnar::Field.new("metric_type", Querious::Columnar::DataType.utf8_view, nullable: false),
+        Querious::Columnar::Field.new("value", Querious::Columnar::DataType.float64, nullable: false),
+        Querious::Columnar::Field.new("unit", Querious::Columnar::DataType.utf8_view, nullable: false),
+        Querious::Columnar::Field.new("attributes_json", Querious::Columnar::DataType.utf8_view, nullable: false),
+        Querious::Columnar::Field.new("tenant_id", Querious::Columnar::DataType.utf8_view, nullable: false),
+      ])
+
+      pt_acme = Querious::Otel::OtelMetricPoint.new(
+        time_unix_nano: base_ns,
+        service_name: "acme-api",
+        name: "req_count",
+        metric_type: "gauge",
+        value: 11.0,
+        attributes_json: %({"env":"acme-prod"}),
+        tenant_id: "acme",
+      )
+      pt_beta = Querious::Otel::OtelMetricPoint.new(
+        time_unix_nano: base_ns,
+        service_name: "beta-api",
+        name: "req_count",
+        metric_type: "gauge",
+        value: 99.0,
+        attributes_json: %({"env":"beta-prod"}),
+        tenant_id: "beta",
+      )
+      store.record(pt_acme)
+      store.record(pt_beta)
+
+      m_batch = Querious::Columnar::RecordBatch.new(
+        metrics_schema,
+        [
+          Querious::Columnar::Int64Array.from_values([base_ns, base_ns], pool: pool),
+          Querious::Columnar::Utf8ViewArray.from_values(["acme-api", "beta-api"], pool: pool),
+          Querious::Columnar::Utf8ViewArray.from_values(["req_count", "req_count"], pool: pool),
+          Querious::Columnar::Utf8ViewArray.from_values(["gauge", "gauge"], pool: pool),
+          Querious::Columnar::Float64Array.from_values([11.0, 99.0], pool: pool),
+          Querious::Columnar::Utf8ViewArray.from_values(["1", "1"], pool: pool),
+          Querious::Columnar::Utf8ViewArray.from_values([%({"env":"acme-prod"}), %({"env":"beta-prod"})], pool: pool),
+          Querious::Columnar::Utf8ViewArray.from_values(["acme", "beta"], pool: pool),
+        ] of Querious::Columnar::ColumnArray
+      )
+      m_tbl = session.register_batches("otel_metrics", metrics_schema, [m_batch])
+
+      # Allocate a large unrelated table in the GLOBAL memory pool (> 64KB)
+      big_schema = Querious::Columnar::Schema.new([
+        Querious::Columnar::Field.new("id", Querious::Columnar::DataType.int64, nullable: false),
+        Querious::Columnar::Field.new("payload", Querious::Columnar::DataType.utf8_view, nullable: false),
+      ])
+      big_ids = Array(Int64).new(4_000) { |i| i.to_i64 }
+      big_strs = Array(String).new(4_000) { |i| "row-#{i}-" + ("x" * 24) }
+      big_batch = Querious::Columnar::RecordBatch.new(
+        big_schema,
+        [
+          Querious::Columnar::Int64Array.from_values(big_ids, pool: pool),
+          Querious::Columnar::Utf8ViewArray.from_values(big_strs, pool: pool),
+        ] of Querious::Columnar::ColumnArray
+      )
+      big_tbl = session.register_batches("big_table", big_schema, [big_batch])
+
+      # Global pool now uses > 64KB; set acme's per-query memory limit to 32KB (32_768 bytes)
+      # and scan limit to 10_000 bytes!
+      pool.used_bytes.should be > 65_536_i64
+      quota = Querious::Security::QuotaEnforcer.new(
+        Querious::Security::QuotaConfig.new(
+          max_query_memory_bytes: 32_768_i64,
+          max_query_scan_bytes: 10_000_i64,
+        )
+      )
+
+      server = Querious::HttpApi::Server.new(
+        session: session,
+        host: "127.0.0.1",
+        port: 0,
+        auth_provider: auth,
+        quota_enforcer: quota,
+        series_store: store,
+      )
+      server.start
+
+      begin
+        eval_t = base_ns.to_f64 / 1_000_000_000.0
+
+        # 1. PromQL instant & range queries are strictly isolated per authenticated tenant
+        acme_q = JSON.parse(HTTP::Client.get(
+          "#{server.base_url}/api/v1/query?query=req_count&time=#{eval_t}",
+          headers: HTTP::Headers{"Authorization" => "Bearer acme-tok"},
+        ).body)
+        acme_q["data"]["result"].as_a.size.should eq(1)
+        acme_q["data"]["result"][0]["value"][1].as_s.to_f64.should be_close(11.0, 1e-6)
+
+        beta_q = JSON.parse(HTTP::Client.get(
+          "#{server.base_url}/api/v1/query?query=req_count&time=#{eval_t}",
+          headers: HTTP::Headers{"Authorization" => "Bearer beta-tok"},
+        ).body)
+        beta_q["data"]["result"].as_a.size.should eq(1)
+        beta_q["data"]["result"][0]["value"][1].as_s.to_f64.should be_close(99.0, 1e-6)
+
+        acme_vals = JSON.parse(HTTP::Client.get(
+          "#{server.base_url}/api/v1/label/env/values",
+          headers: HTTP::Headers{"Authorization" => "Bearer acme-tok"},
+        ).body)
+        acme_vals["data"].as_a.map(&.as_s).should eq(["acme-prod"])
+
+        # 2. Small query succeeds even though global pool.used_bytes > max_query_memory_bytes!
+        small_res = HTTP::Client.post(
+          "#{server.base_url}/v1/sql",
+          headers: HTTP::Headers{"Authorization" => "Bearer acme-tok"},
+          body: "SELECT name, value FROM otel_metrics WHERE tenant_id = 'acme'",
+        )
+        small_res.status_code.should eq(200)
+        JSON.parse(small_res.body)["row_count"].as_i64.should eq(1_i64)
+
+        # 3. Large scan exceeding max_query_scan_bytes (10_000 bytes) returns 429 Too Many Requests
+        big_res = HTTP::Client.post(
+          "#{server.base_url}/v1/sql",
+          headers: HTTP::Headers{"Authorization" => "Bearer acme-tok"},
+          body: "SELECT id, payload FROM big_table",
+        )
+        big_res.status_code.should eq(429)
+        big_res.headers["Retry-After"].to_i.should be >= 1
+      ensure
+        server.stop
+        m_tbl.release
+        big_tbl.release
+      end
+    end
+  end
 end
