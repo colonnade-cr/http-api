@@ -557,32 +557,26 @@ module Querious
             res.status = HTTP::Status::OK
             res.content_type = "application/json"
             headers_sent = true
-            JSON.build(res) do |json|
-              json.object do
-                json.field "schema" do
-                  write_schema_json(json, schema)
+            res << %({"schema":)
+            JSON.build(res) { |json| write_schema_json(json, schema) }
+            res << %(,"rows":[)
+            first_row = true
+            exec_stream.each_batch do |batch|
+              begin
+                cancellation.check!
+                batch_bytes = estimate_batch_bytes(batch)
+                scanned_bytes += batch_bytes
+                enforce_query_budgets!(tenant_id, ctx, scanned_bytes)
+                rc = batch.row_count
+                if rc > 0
+                  output_rows += rc.to_i64
+                  first_row = write_json_array_batch(res, batch, first_row)
                 end
-                json.field "rows" do
-                  json.array do
-                    exec_stream.each_batch do |batch|
-                      begin
-                        cancellation.check!
-                        batch_bytes = estimate_batch_bytes(batch)
-                        scanned_bytes += batch_bytes
-                        enforce_query_budgets!(tenant_id, ctx, scanned_bytes)
-                        output_rows += batch.row_count.to_i64
-                        each_logical_row(batch) do |r|
-                          write_row_object(json, batch, r)
-                        end
-                      ensure
-                        batch.release
-                      end
-                    end
-                  end
-                end
-                json.field "row_count", output_rows
+              ensure
+                batch.release
               end
             end
+            res << %(],"row_count":) << output_rows << '}'
             res.flush
           end
 
@@ -1187,6 +1181,138 @@ module Querious
             yield r
           end
         end
+      end
+
+      # Fast chunked JSON array batch serializer for `OutputFormat::Json` avoiding
+      # per-cell `JSON::Builder` state checks and `Utf8ViewArray` `String` allocations.
+      private def write_json_array_batch(
+        io : IO,
+        batch : Columnar::RecordBatch,
+        first_row : Bool,
+      ) : Bool
+        # Check if all columns are scalar/fast-path types; if any nested type exists,
+        # stream via JSON::Builder cleanly for that batch.
+        all_fast = true
+        batch.columns.each do |raw_col|
+          c = raw_col
+          while c.is_a?(Columnar::ConstantArray)
+            c = c.value
+          end
+          case c
+          when Columnar::Int8Array, Columnar::Int16Array, Columnar::Int32Array, Columnar::Int64Array,
+               Columnar::UInt8Array, Columnar::UInt16Array, Columnar::UInt32Array, Columnar::UInt64Array,
+               Columnar::Float32Array, Columnar::Float64Array, Columnar::BooleanArray, Columnar::Utf8ViewArray
+            # fast path supported
+          else
+            all_fast = false
+            break
+          end
+        end
+
+        unless all_fast
+          is_first = first_row
+          each_logical_row(batch) do |r|
+            io << ',' unless is_first
+            is_first = false
+            JSON.build(io) { |json| write_row_object(json, batch, r) }
+          end
+          return is_first
+        end
+
+        buf = IO::Memory.new(65_536)
+        is_first = first_row
+        fields = batch.schema.fields
+        cols = batch.columns
+        prefixes = Array(Bytes).new(cols.size) do |idx|
+          pio = IO::Memory.new(fields[idx].name.bytesize + 6)
+          pio.write_byte((idx == 0 ? '{' : ',').ord.to_u8)
+          JSON.build(pio) { |j| j.string(fields[idx].name) }
+          pio.write_byte(':'.ord.to_u8)
+          pio.to_slice
+        end
+
+        each_logical_row(batch) do |r|
+          buf.write_byte(','.ord.to_u8) unless is_first
+          is_first = false
+          if cols.empty?
+            buf << "{}"
+          else
+            cols.each_with_index do |raw_col, c_idx|
+              buf.write(prefixes[c_idx])
+              col = raw_col
+              row = r
+              while col.is_a?(Columnar::ConstantArray)
+                col = col.value
+                row = 0
+              end
+              if col.null?(row)
+                buf << "null"
+              else
+                case col
+                when Columnar::Int8Array    then buf << col.values_ptr[row]
+                when Columnar::Int16Array   then buf << col.values_ptr[row]
+                when Columnar::Int32Array   then buf << col.values_ptr[row]
+                when Columnar::Int64Array   then buf << col.values_ptr[row]
+                when Columnar::UInt8Array   then buf << col.values_ptr[row]
+                when Columnar::UInt16Array  then buf << col.values_ptr[row]
+                when Columnar::UInt32Array  then buf << col.values_ptr[row]
+                when Columnar::UInt64Array  then buf << col.values_ptr[row]
+                when Columnar::Float32Array
+                  v = col.values_ptr[row]
+                  v.finite? ? (buf << v) : (buf << "null")
+                when Columnar::Float64Array
+                  v = col.values_ptr[row]
+                  v.finite? ? (buf << v) : (buf << "null")
+                when Columnar::BooleanArray
+                  buf << (col.raw_value(row) ? "true" : "false")
+                when Columnar::Utf8ViewArray
+                  write_escaped_json_bytes(buf, col.raw_bytes(row))
+                end
+              end
+            end
+            buf.write_byte('}'.ord.to_u8)
+          end
+          if buf.pos >= 56_000
+            io.write(buf.to_slice)
+            buf.clear
+          end
+        end
+        io.write(buf.to_slice) if buf.pos > 0
+        is_first
+      end
+
+      @[AlwaysInline]
+      private def write_escaped_json_bytes(buf : IO::Memory, bytes : Bytes) : Nil
+        buf.write_byte('"'.ord.to_u8)
+        ptr = bytes.to_unsafe
+        len = bytes.size
+        start = 0
+        i = 0
+        while i < len
+          b = ptr[i]
+          if b < 0x20_u8 || b == '"'.ord.to_u8 || b == '\\'.ord.to_u8
+            buf.write(Slice.new(ptr + start, i - start)) if i > start
+            case b
+            when '"'.ord.to_u8  then buf << %(\\")
+            when '\\'.ord.to_u8 then buf << %(\\\\)
+            when '\b'.ord.to_u8 then buf << %(\\b)
+            when '\f'.ord.to_u8 then buf << %(\\f)
+            when '\n'.ord.to_u8 then buf << %(\\n)
+            when '\r'.ord.to_u8 then buf << %(\\r)
+            when '\t'.ord.to_u8 then buf << %(\\t)
+            else
+              buf << "\\u00"
+              hi = b >> 4
+              lo = b & 0x0F_u8
+              buf.write_byte((hi < 10 ? ('0'.ord.to_u8 + hi) : ('a'.ord.to_u8 + hi - 10)))
+              buf.write_byte((lo < 10 ? ('0'.ord.to_u8 + lo) : ('a'.ord.to_u8 + lo - 10)))
+            end
+            start = i + 1
+          end
+          i += 1
+        end
+        buf.write(Slice.new(ptr + start, len - start)) if start < len
+        buf.write_byte('"'.ord.to_u8)
       end
 
       private def write_row_object(
