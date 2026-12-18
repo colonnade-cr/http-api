@@ -1249,14 +1249,14 @@ module Querious
                 buf << "null"
               else
                 case col
-                when Columnar::Int8Array    then buf << col.values_ptr[row]
-                when Columnar::Int16Array   then buf << col.values_ptr[row]
-                when Columnar::Int32Array   then buf << col.values_ptr[row]
-                when Columnar::Int64Array   then buf << col.values_ptr[row]
-                when Columnar::UInt8Array   then buf << col.values_ptr[row]
-                when Columnar::UInt16Array  then buf << col.values_ptr[row]
-                when Columnar::UInt32Array  then buf << col.values_ptr[row]
-                when Columnar::UInt64Array  then buf << col.values_ptr[row]
+                when Columnar::Int8Array   then buf << col.values_ptr[row]
+                when Columnar::Int16Array  then buf << col.values_ptr[row]
+                when Columnar::Int32Array  then buf << col.values_ptr[row]
+                when Columnar::Int64Array  then buf << col.values_ptr[row]
+                when Columnar::UInt8Array  then buf << col.values_ptr[row]
+                when Columnar::UInt16Array then buf << col.values_ptr[row]
+                when Columnar::UInt32Array then buf << col.values_ptr[row]
+                when Columnar::UInt64Array then buf << col.values_ptr[row]
                 when Columnar::Float32Array
                   v = col.values_ptr[row]
                   v.finite? ? (buf << v) : (buf << "null")
