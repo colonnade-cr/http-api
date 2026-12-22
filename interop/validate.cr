@@ -95,26 +95,26 @@ def assert_true(label : String, cond : Bool, detail : String = "") : Nil
   end
 end
 
-def build_i64_array(vals : Array(Int64?), pool : Querious::Columnar::MemoryPool) : Querious::Columnar::ColumnArray
-  b = Querious::Columnar::PrimitiveArrayBuilder(Int64).new(vals.size, pool: pool)
+def build_i64_array(vals : Array(Int64?), pool : Arrow::MemoryPool) : Arrow::ColumnArray
+  b = Arrow::PrimitiveArrayBuilder(Int64).new(vals.size, pool: pool)
   vals.each { |v| v.nil? ? b.append_null : b.append(v) }
   b.finish
 end
 
-def build_f64_array(vals : Array(Float64?), pool : Querious::Columnar::MemoryPool) : Querious::Columnar::ColumnArray
-  b = Querious::Columnar::PrimitiveArrayBuilder(Float64).new(vals.size, pool: pool)
+def build_f64_array(vals : Array(Float64?), pool : Arrow::MemoryPool) : Arrow::ColumnArray
+  b = Arrow::PrimitiveArrayBuilder(Float64).new(vals.size, pool: pool)
   vals.each { |v| v.nil? ? b.append_null : b.append(v) }
   b.finish
 end
 
-def build_bool_array(vals : Array(Bool?), pool : Querious::Columnar::MemoryPool) : Querious::Columnar::ColumnArray
-  b = Querious::Columnar::BooleanArrayBuilder.new(vals.size, pool: pool)
+def build_bool_array(vals : Array(Bool?), pool : Arrow::MemoryPool) : Arrow::ColumnArray
+  b = Arrow::BooleanArrayBuilder.new(vals.size, pool: pool)
   vals.each { |v| v.nil? ? b.append_null : b.append(v) }
   b.finish
 end
 
-def build_str_array(vals : Array(String?), pool : Querious::Columnar::MemoryPool) : Querious::Columnar::ColumnArray
-  b = Querious::Columnar::Utf8ViewArrayBuilder.new(vals.size, pool: pool)
+def build_str_array(vals : Array(String?), pool : Arrow::MemoryPool) : Arrow::ColumnArray
+  b = Arrow::Utf8ViewArrayBuilder.new(vals.size, pool: pool)
   vals.each { |v| v.nil? ? b.append_null : b.append(v) }
   b.finish
 end
@@ -129,7 +129,7 @@ puts "  DuckDB: #{duckdb_bin}"
 work_dir = File.tempname("querious_http_api_interop")
 Dir.mkdir_p(work_dir)
 
-pool = Querious::Columnar::MemoryPool.new
+pool = Arrow::MemoryPool.new
 auth_token = "interop-secret-token-42"
 auth_headers = {"Authorization" => "Bearer #{auth_token}"}
 
@@ -150,23 +150,23 @@ begin
     {10_i64, "south", nil, 6_i64, nil, nil},
   ]
 
-  orders_schema = Querious::Columnar::Schema.new([
-    Querious::Columnar::Field.new("order_id", Querious::Columnar::DataType.int64),
-    Querious::Columnar::Field.new("region", Querious::Columnar::DataType.utf8_view),
-    Querious::Columnar::Field.new("product", Querious::Columnar::DataType.utf8_view, nullable: true),
-    Querious::Columnar::Field.new("qty", Querious::Columnar::DataType.int64, nullable: true),
-    Querious::Columnar::Field.new("price", Querious::Columnar::DataType.float64, nullable: true),
-    Querious::Columnar::Field.new("paid", Querious::Columnar::DataType.boolean, nullable: true),
+  orders_schema = Arrow::Schema.new([
+    Arrow::Field.new("order_id", Arrow::DataType.int64),
+    Arrow::Field.new("region", Arrow::DataType.utf8_view),
+    Arrow::Field.new("product", Arrow::DataType.utf8_view, nullable: true),
+    Arrow::Field.new("qty", Arrow::DataType.int64, nullable: true),
+    Arrow::Field.new("price", Arrow::DataType.float64, nullable: true),
+    Arrow::Field.new("paid", Arrow::DataType.boolean, nullable: true),
   ])
 
-  orders_batch = Querious::Columnar::RecordBatch.new(orders_schema, [
+  orders_batch = Arrow::RecordBatch.new(orders_schema, [
     build_i64_array(orders_rows.map { |r| r[0].as(Int64?) }, pool),
     build_str_array(orders_rows.map { |r| r[1].as(String?) }, pool),
     build_str_array(orders_rows.map { |r| r[2] }, pool),
     build_i64_array(orders_rows.map { |r| r[3] }, pool),
     build_f64_array(orders_rows.map { |r| r[4] }, pool),
     build_bool_array(orders_rows.map { |r| r[5] }, pool),
-  ] of Querious::Columnar::ColumnArray, orders_rows.size)
+  ] of Arrow::ColumnArray, orders_rows.size)
 
   orders_tbl = session.register_batches("orders", orders_schema, [orders_batch])
 
@@ -370,8 +370,8 @@ begin
       while batch = reader.read_batch(pool)
         begin
           arrow_rows += batch.row_count.to_i64
-          qty_col = batch[3].as(Querious::Columnar::Int64Array)
-          price_col = batch[4].as(Querious::Columnar::Float64Array)
+          qty_col = batch[3].as(Arrow::Int64Array)
+          price_col = batch[4].as(Arrow::Float64Array)
           batch.row_count.times do |i|
             arrow_qty_sum += qty_col.raw_value(i) unless qty_col.null?(i)
             arrow_price_sum += price_col.raw_value(i) unless price_col.null?(i)

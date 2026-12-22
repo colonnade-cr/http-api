@@ -4,10 +4,11 @@ require "http/web_socket"
 require "json"
 require "openssl"
 require "socket"
+require "sync"
 require "querious-engine"
 require "querious-metrics"
 require "querious-connectors"
-require "querious-arrow-ipc"
+require "arrow-ipc"
 require "querious-otel"
 
 module Querious
@@ -26,13 +27,13 @@ module Querious
     # HTTP handlers can validate first-batch execution & query budgets before
     # committing `200 OK` response headers, while guaranteeing deterministic release.
     private class PrefetchedStream < RecordBatchStream
-      @first : Columnar::RecordBatch?
+      @first : Arrow::RecordBatch?
       @inner : RecordBatchStream
 
-      def initialize(@first : Columnar::RecordBatch?, @inner : RecordBatchStream)
+      def initialize(@first : Arrow::RecordBatch?, @inner : RecordBatchStream)
       end
 
-      def schema : Columnar::Schema
+      def schema : Arrow::Schema
         @inner.schema
       end
 
@@ -114,7 +115,7 @@ module Querious
       @promql_handler : Otel::PromQL::HttpApiHandler
       @running = Atomic(Bool).new(false)
       @stopped = Atomic(Bool).new(false)
-      @active_mutex = Mutex.new
+      @active_mutex = Sync::Mutex.new
       @active_streams = [] of ActiveStream
       @query_seq = Atomic(Int64).new(0_i64)
 
@@ -535,7 +536,7 @@ module Querious
             res.status = HTTP::Status::OK
             res.content_type = "application/vnd.apache.arrow.stream"
             headers_sent = true
-            writer = ArrowIpc::StreamWriter.new(res, schema, ctx.memory_pool)
+            writer = Arrow::IPC::StreamWriter.new(res, schema, ctx.memory_pool)
             writer.write_schema(schema)
             res.flush
             exec_stream.each_batch do |batch|
@@ -621,7 +622,7 @@ module Querious
               write_json_error(res, HTTP::Status::BAD_REQUEST, ex.message || ex.class.name)
             end
           end
-        rescue ex : Querious::Error | ArgumentError | KeyError
+        rescue ex : Querious::Error | SqlParser::Error | Arrow::Error | ArgumentError | KeyError
           record_failed_query(query_id, query, started_at_ns, t0, instrumented)
           unless headers_sent
             write_json_error(res, HTTP::Status::BAD_REQUEST, ex.message || ex.class.name)
@@ -647,7 +648,7 @@ module Querious
         stream = begin
           logical = @session.sql(sql)
           @session.execute_stream(logical, cancellation)
-        rescue ex : Querious::Error | ArgumentError | KeyError
+        rescue ex : Querious::Error | SqlParser::Error | Arrow::Error | ArgumentError | KeyError
           write_json_error(res, HTTP::Status::BAD_REQUEST, ex.message || ex.class.name)
           return
         end
@@ -660,7 +661,7 @@ module Querious
         res.headers["Connection"] = "keep-alive"
         res.headers["X-Accel-Buffering"] = "no"
 
-        write_mutex = Mutex.new
+        write_mutex = Sync::Mutex.new
         keepalive_stop = Channel(Nil).new(1)
         event_seq = 0_i64
 
@@ -694,7 +695,7 @@ module Querious
             break if cancellation.cancelled?
 
             case msg
-            when Columnar::RecordBatch
+            when Arrow::RecordBatch
               begin
                 write_mutex.synchronize do
                   event_seq = write_sse_batch(res, msg, event_seq, last_event_id)
@@ -722,7 +723,7 @@ module Querious
           @usage_meter.try(&.record_query(tenant_id))
         rescue IO::Error | Socket::Error
           cancellation.cancel
-        rescue ex : Querious::Error | ArgumentError
+        rescue ex : Querious::Error | SqlParser::Error | Arrow::Error | ArgumentError
           unless cancellation.cancelled?
             begin
               write_mutex.synchronize do
@@ -778,7 +779,7 @@ module Querious
         stream = begin
           logical = @session.sql(sql)
           @session.execute_stream(logical, cancellation)
-        rescue ex : Querious::Error | ArgumentError | KeyError
+        rescue ex : Querious::Error | SqlParser::Error | Arrow::Error | ArgumentError | KeyError
           begin
             ws.send({"event" => "error", "error" => ex.message || ex.class.name}.to_json)
             ws.close(HTTP::WebSocket::CloseCode::NormalClosure, "query error")
@@ -833,7 +834,7 @@ module Querious
               break if closed.get || cancellation.cancelled?
 
               case msg
-              when Columnar::RecordBatch
+              when Arrow::RecordBatch
                 begin
                   send_ws_batch(ws, msg, closed, cancellation)
                 ensure
@@ -854,7 +855,7 @@ module Querious
           rescue IO::Error | Socket::Error
             closed.set(true)
             cancellation.cancel
-          rescue ex : Querious::Error | ArgumentError
+          rescue ex : Querious::Error | SqlParser::Error | Arrow::Error | ArgumentError
             unless closed.get
               begin
                 ws.send({"event" => "error", "error" => ex.message || ex.class.name}.to_json)
@@ -949,7 +950,7 @@ module Querious
         rescue ex : Security::QuotaExceededError
           res.headers["Retry-After"] = ex.retry_after_seconds.to_s
           write_json_error(res, HTTP::Status::TOO_MANY_REQUESTS, ex.message || "Quota exceeded")
-        rescue ex : Querious::Error
+        rescue ex : Querious::Error | Arrow::Error
           write_json_error(res, HTTP::Status::BAD_REQUEST, "Invalid Remote-Write payload: #{ex.message}")
         end
       end
@@ -988,11 +989,11 @@ module Querious
         end
       end
 
-      private def pull_first_batch(stream : RecordBatchStream) : Columnar::RecordBatch?
+      private def pull_first_batch(stream : RecordBatchStream) : Arrow::RecordBatch?
         loop do
           msg = stream.next_message
           case msg
-          when Columnar::RecordBatch
+          when Arrow::RecordBatch
             return msg
           when EndOfStream
             return nil
@@ -1004,7 +1005,7 @@ module Querious
         end
       end
 
-      private def estimate_batch_bytes(batch : Columnar::RecordBatch) : Int64
+      private def estimate_batch_bytes(batch : Arrow::RecordBatch) : Int64
         batch.row_count.to_i64 * Math.max(batch.schema.size, 1).to_i64 * 8_i64
       end
 
@@ -1107,7 +1108,7 @@ module Querious
         end
       end
 
-      private def write_schema_json(json : JSON::Builder, schema : Columnar::Schema) : Nil
+      private def write_schema_json(json : JSON::Builder, schema : Arrow::Schema) : Nil
         json.array do
           schema.fields.each do |field|
             json.object do
@@ -1121,7 +1122,7 @@ module Querious
 
       private def write_sse_batch(
         io : IO,
-        batch : Columnar::RecordBatch,
+        batch : Arrow::RecordBatch,
         event_seq : Int64,
         last_event_id : Int64,
       ) : Int64
@@ -1138,7 +1139,7 @@ module Querious
 
       private def send_ws_batch(
         ws : HTTP::WebSocket,
-        batch : Columnar::RecordBatch,
+        batch : Arrow::RecordBatch,
         closed : Atomic(Bool),
         cancellation : CancellationToken,
       ) : Nil
@@ -1151,7 +1152,7 @@ module Querious
 
       private def write_changelog_event_json(
         io : IO,
-        batch : Columnar::RecordBatch,
+        batch : Arrow::RecordBatch,
         r : Int32,
       ) : Nil
         op_tag = if ops = batch.ops
@@ -1170,7 +1171,7 @@ module Querious
         end
       end
 
-      private def each_logical_row(batch : Columnar::RecordBatch, & : Int32 ->) : Nil
+      private def each_logical_row(batch : Arrow::RecordBatch, & : Int32 ->) : Nil
         if sel = batch.selection
           sel_ptr = sel.indices_ptr
           sel.length.times do |k|
@@ -1187,7 +1188,7 @@ module Querious
       # per-cell `JSON::Builder` state checks and `Utf8ViewArray` `String` allocations.
       private def write_json_array_batch(
         io : IO,
-        batch : Columnar::RecordBatch,
+        batch : Arrow::RecordBatch,
         first_row : Bool,
       ) : Bool
         # Check if all columns are scalar/fast-path types; if any nested type exists,
@@ -1195,13 +1196,13 @@ module Querious
         all_fast = true
         batch.columns.each do |raw_col|
           c = raw_col
-          while c.is_a?(Columnar::ConstantArray)
+          while c.is_a?(Arrow::ConstantArray)
             c = c.value
           end
           case c
-          when Columnar::Int8Array, Columnar::Int16Array, Columnar::Int32Array, Columnar::Int64Array,
-               Columnar::UInt8Array, Columnar::UInt16Array, Columnar::UInt32Array, Columnar::UInt64Array,
-               Columnar::Float32Array, Columnar::Float64Array, Columnar::BooleanArray, Columnar::Utf8ViewArray
+          when Arrow::Int8Array, Arrow::Int16Array, Arrow::Int32Array, Arrow::Int64Array,
+               Arrow::UInt8Array, Arrow::UInt16Array, Arrow::UInt32Array, Arrow::UInt64Array,
+               Arrow::Float32Array, Arrow::Float64Array, Arrow::BooleanArray, Arrow::Utf8ViewArray
             # fast path supported
           else
             all_fast = false
@@ -1241,7 +1242,7 @@ module Querious
               buf.write(prefixes[c_idx])
               col = raw_col
               row = r
-              while col.is_a?(Columnar::ConstantArray)
+              while col.is_a?(Arrow::ConstantArray)
                 col = col.value
                 row = 0
               end
@@ -1249,23 +1250,23 @@ module Querious
                 buf << "null"
               else
                 case col
-                when Columnar::Int8Array   then buf << col.values_ptr[row]
-                when Columnar::Int16Array  then buf << col.values_ptr[row]
-                when Columnar::Int32Array  then buf << col.values_ptr[row]
-                when Columnar::Int64Array  then buf << col.values_ptr[row]
-                when Columnar::UInt8Array  then buf << col.values_ptr[row]
-                when Columnar::UInt16Array then buf << col.values_ptr[row]
-                when Columnar::UInt32Array then buf << col.values_ptr[row]
-                when Columnar::UInt64Array then buf << col.values_ptr[row]
-                when Columnar::Float32Array
+                when Arrow::Int8Array   then buf << col.values_ptr[row]
+                when Arrow::Int16Array  then buf << col.values_ptr[row]
+                when Arrow::Int32Array  then buf << col.values_ptr[row]
+                when Arrow::Int64Array  then buf << col.values_ptr[row]
+                when Arrow::UInt8Array  then buf << col.values_ptr[row]
+                when Arrow::UInt16Array then buf << col.values_ptr[row]
+                when Arrow::UInt32Array then buf << col.values_ptr[row]
+                when Arrow::UInt64Array then buf << col.values_ptr[row]
+                when Arrow::Float32Array
                   v = col.values_ptr[row]
                   v.finite? ? (buf << v) : (buf << "null")
-                when Columnar::Float64Array
+                when Arrow::Float64Array
                   v = col.values_ptr[row]
                   v.finite? ? (buf << v) : (buf << "null")
-                when Columnar::BooleanArray
+                when Arrow::BooleanArray
                   buf << (col.raw_value(row) ? "true" : "false")
-                when Columnar::Utf8ViewArray
+                when Arrow::Utf8ViewArray
                   write_escaped_json_bytes(buf, col.raw_bytes(row))
                 end
               end
@@ -1317,7 +1318,7 @@ module Querious
 
       private def write_row_object(
         json : JSON::Builder,
-        batch : Columnar::RecordBatch,
+        batch : Arrow::RecordBatch,
         r : Int32,
       ) : Nil
         json.object do
@@ -1331,7 +1332,7 @@ module Querious
 
       private def write_column_value(
         json : JSON::Builder,
-        col : Columnar::ColumnArray,
+        col : Arrow::ColumnArray,
         r : Int32,
       ) : Nil
         if col.null?(r)
@@ -1340,34 +1341,34 @@ module Querious
         end
 
         case col
-        when Columnar::Int8Array   then json.number(col.raw_value(r))
-        when Columnar::Int16Array  then json.number(col.raw_value(r))
-        when Columnar::Int32Array  then json.number(col.raw_value(r))
-        when Columnar::Int64Array  then json.number(col.raw_value(r))
-        when Columnar::UInt8Array  then json.number(col.raw_value(r))
-        when Columnar::UInt16Array then json.number(col.raw_value(r))
-        when Columnar::UInt32Array then json.number(col.raw_value(r))
-        when Columnar::UInt64Array then json.number(col.raw_value(r))
-        when Columnar::Float32Array
+        when Arrow::Int8Array   then json.number(col.raw_value(r))
+        when Arrow::Int16Array  then json.number(col.raw_value(r))
+        when Arrow::Int32Array  then json.number(col.raw_value(r))
+        when Arrow::Int64Array  then json.number(col.raw_value(r))
+        when Arrow::UInt8Array  then json.number(col.raw_value(r))
+        when Arrow::UInt16Array then json.number(col.raw_value(r))
+        when Arrow::UInt32Array then json.number(col.raw_value(r))
+        when Arrow::UInt64Array then json.number(col.raw_value(r))
+        when Arrow::Float32Array
           v = col.raw_value(r)
           v.finite? ? json.number(v) : json.null
-        when Columnar::Float64Array
+        when Arrow::Float64Array
           v = col.raw_value(r)
           v.finite? ? json.number(v) : json.null
-        when Columnar::BooleanArray
+        when Arrow::BooleanArray
           json.bool(col.raw_value(r))
-        when Columnar::Utf8ViewArray
+        when Arrow::Utf8ViewArray
           json.string(String.new(col.raw_bytes(r)))
-        when Columnar::ConstantArray
+        when Arrow::ConstantArray
           write_column_value(json, col.value, 0)
-        when Columnar::ListArray
+        when Arrow::ListArray
           s, e = col.value_range(r)
           json.array do
             (s...e).each do |idx|
               write_column_value(json, col.values, idx)
             end
           end
-        when Columnar::StructArray
+        when Arrow::StructArray
           json.object do
             col.field_names.each_with_index do |fname, i|
               json.field(fname) do
@@ -1375,7 +1376,7 @@ module Querious
               end
             end
           end
-        when Columnar::DictionaryArray
+        when Arrow::DictionaryArray
           write_column_value(json, col.values, col.key_at(r))
         else
           raise UnsupportedError.new("HttpApi cannot serialize column type #{col.class}")

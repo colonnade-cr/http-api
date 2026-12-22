@@ -1,6 +1,6 @@
 require "querious-engine"
 require "querious-metrics"
 require "querious-connectors"
-require "querious-arrow-ipc"
+require "arrow-ipc"
 require "querious-otel"
 require "./querious/http_api/server"

@@ -171,12 +171,12 @@ describe "Hardened Querious::HttpApi::Server" do
   it "supports SSE Last-Event-ID cursor resume and periodic : keepalive comments" do
     with_checked_pool do |pool|
       session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
-      schema = Querious::Columnar::Schema.new([
-        Querious::Columnar::Field.new("n", Querious::Columnar::DataType.int64, nullable: false),
+      schema = Arrow::Schema.new([
+        Arrow::Field.new("n", Arrow::DataType.int64, nullable: false),
       ])
-      batch = Querious::Columnar::RecordBatch.new(
+      batch = Arrow::RecordBatch.new(
         schema,
-        [Querious::Columnar::Int64Array.from_values([10_i64, 20_i64, 30_i64], pool: pool)] of Querious::Columnar::ColumnArray
+        [Arrow::Int64Array.from_values([10_i64, 20_i64, 30_i64], pool: pool)] of Arrow::ColumnArray
       )
       tbl = session.register_batches("nums", schema, [batch])
 
@@ -270,15 +270,15 @@ describe "Hardened Querious::HttpApi::Server" do
 
       # Populate multi-tenant metrics table with tenant_id column
       base_ns = 1_700_000_000_000_000_000_i64
-      metrics_schema = Querious::Columnar::Schema.new([
-        Querious::Columnar::Field.new("time_unix_nano", Querious::Columnar::DataType.int64, nullable: false),
-        Querious::Columnar::Field.new("service_name", Querious::Columnar::DataType.utf8_view, nullable: false),
-        Querious::Columnar::Field.new("name", Querious::Columnar::DataType.utf8_view, nullable: false),
-        Querious::Columnar::Field.new("metric_type", Querious::Columnar::DataType.utf8_view, nullable: false),
-        Querious::Columnar::Field.new("value", Querious::Columnar::DataType.float64, nullable: false),
-        Querious::Columnar::Field.new("unit", Querious::Columnar::DataType.utf8_view, nullable: false),
-        Querious::Columnar::Field.new("attributes_json", Querious::Columnar::DataType.utf8_view, nullable: false),
-        Querious::Columnar::Field.new("tenant_id", Querious::Columnar::DataType.utf8_view, nullable: false),
+      metrics_schema = Arrow::Schema.new([
+        Arrow::Field.new("time_unix_nano", Arrow::DataType.int64, nullable: false),
+        Arrow::Field.new("service_name", Arrow::DataType.utf8_view, nullable: false),
+        Arrow::Field.new("name", Arrow::DataType.utf8_view, nullable: false),
+        Arrow::Field.new("metric_type", Arrow::DataType.utf8_view, nullable: false),
+        Arrow::Field.new("value", Arrow::DataType.float64, nullable: false),
+        Arrow::Field.new("unit", Arrow::DataType.utf8_view, nullable: false),
+        Arrow::Field.new("attributes_json", Arrow::DataType.utf8_view, nullable: false),
+        Arrow::Field.new("tenant_id", Arrow::DataType.utf8_view, nullable: false),
       ])
 
       pt_acme = Querious::Otel::OtelMetricPoint.new(
@@ -302,34 +302,34 @@ describe "Hardened Querious::HttpApi::Server" do
       store.record(pt_acme)
       store.record(pt_beta)
 
-      m_batch = Querious::Columnar::RecordBatch.new(
+      m_batch = Arrow::RecordBatch.new(
         metrics_schema,
         [
-          Querious::Columnar::Int64Array.from_values([base_ns, base_ns], pool: pool),
-          Querious::Columnar::Utf8ViewArray.from_values(["acme-api", "beta-api"], pool: pool),
-          Querious::Columnar::Utf8ViewArray.from_values(["req_count", "req_count"], pool: pool),
-          Querious::Columnar::Utf8ViewArray.from_values(["gauge", "gauge"], pool: pool),
-          Querious::Columnar::Float64Array.from_values([11.0, 99.0], pool: pool),
-          Querious::Columnar::Utf8ViewArray.from_values(["1", "1"], pool: pool),
-          Querious::Columnar::Utf8ViewArray.from_values([%({"env":"acme-prod"}), %({"env":"beta-prod"})], pool: pool),
-          Querious::Columnar::Utf8ViewArray.from_values(["acme", "beta"], pool: pool),
-        ] of Querious::Columnar::ColumnArray
+          Arrow::Int64Array.from_values([base_ns, base_ns], pool: pool),
+          Arrow::Utf8ViewArray.from_values(["acme-api", "beta-api"], pool: pool),
+          Arrow::Utf8ViewArray.from_values(["req_count", "req_count"], pool: pool),
+          Arrow::Utf8ViewArray.from_values(["gauge", "gauge"], pool: pool),
+          Arrow::Float64Array.from_values([11.0, 99.0], pool: pool),
+          Arrow::Utf8ViewArray.from_values(["1", "1"], pool: pool),
+          Arrow::Utf8ViewArray.from_values([%({"env":"acme-prod"}), %({"env":"beta-prod"})], pool: pool),
+          Arrow::Utf8ViewArray.from_values(["acme", "beta"], pool: pool),
+        ] of Arrow::ColumnArray
       )
       m_tbl = session.register_batches("otel_metrics", metrics_schema, [m_batch])
 
       # Allocate a large unrelated table in the GLOBAL memory pool (> 64KB)
-      big_schema = Querious::Columnar::Schema.new([
-        Querious::Columnar::Field.new("id", Querious::Columnar::DataType.int64, nullable: false),
-        Querious::Columnar::Field.new("payload", Querious::Columnar::DataType.utf8_view, nullable: false),
+      big_schema = Arrow::Schema.new([
+        Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
+        Arrow::Field.new("payload", Arrow::DataType.utf8_view, nullable: false),
       ])
       big_ids = Array(Int64).new(4_000) { |i| i.to_i64 }
       big_strs = Array(String).new(4_000) { |i| "row-#{i}-" + ("x" * 24) }
-      big_batch = Querious::Columnar::RecordBatch.new(
+      big_batch = Arrow::RecordBatch.new(
         big_schema,
         [
-          Querious::Columnar::Int64Array.from_values(big_ids, pool: pool),
-          Querious::Columnar::Utf8ViewArray.from_values(big_strs, pool: pool),
-        ] of Querious::Columnar::ColumnArray
+          Arrow::Int64Array.from_values(big_ids, pool: pool),
+          Arrow::Utf8ViewArray.from_values(big_strs, pool: pool),
+        ] of Arrow::ColumnArray
       )
       big_tbl = session.register_batches("big_table", big_schema, [big_batch])
 

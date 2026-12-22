@@ -17,8 +17,8 @@ dependencies:
   querious-connectors:
     github: querious-cr/connectors
     branch: main
-  querious-arrow-ipc:
-    github: querious-cr/arrow-ipc
+  arrow-ipc:
+    github: arrow-cr/arrow-ipc
     branch: main
   querious-otel:
     github: querious-cr/otel

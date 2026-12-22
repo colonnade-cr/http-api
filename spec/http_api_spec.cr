@@ -1,42 +1,42 @@
 require "./spec_helper"
 
 private def make_products_table(
-  pool : Querious::Columnar::MemoryPool,
-) : {Querious::Columnar::Schema, Querious::MemoryTable}
-  schema = Querious::Columnar::Schema.new([
-    Querious::Columnar::Field.new("id", Querious::Columnar::DataType.int64, nullable: false),
-    Querious::Columnar::Field.new("name", Querious::Columnar::DataType.utf8_view, nullable: false),
-    Querious::Columnar::Field.new("price", Querious::Columnar::DataType.float64, nullable: true),
-    Querious::Columnar::Field.new("active", Querious::Columnar::DataType.boolean, nullable: false),
+  pool : Arrow::MemoryPool,
+) : {Arrow::Schema, Querious::MemoryTable}
+  schema = Arrow::Schema.new([
+    Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
+    Arrow::Field.new("name", Arrow::DataType.utf8_view, nullable: false),
+    Arrow::Field.new("price", Arrow::DataType.float64, nullable: true),
+    Arrow::Field.new("active", Arrow::DataType.boolean, nullable: false),
   ])
 
-  batch = Querious::Columnar::RecordBatch.new(
+  batch = Arrow::RecordBatch.new(
     schema,
     [
-      Querious::Columnar::Int64Array.from_values([1_i64, 2_i64, 3_i64], pool: pool),
-      Querious::Columnar::Utf8ViewArray.from_values(["Widget", "Gadget", "Gizmo"], pool: pool),
-      Querious::Columnar::Float64Array.from_nullable([19.5, 42.0, nil], pool: pool),
-      Querious::Columnar::BooleanArray.from_values([true, false, true], pool: pool),
-    ] of Querious::Columnar::ColumnArray
+      Arrow::Int64Array.from_values([1_i64, 2_i64, 3_i64], pool: pool),
+      Arrow::Utf8ViewArray.from_values(["Widget", "Gadget", "Gizmo"], pool: pool),
+      Arrow::Float64Array.from_nullable([19.5, 42.0, nil], pool: pool),
+      Arrow::BooleanArray.from_values([true, false, true], pool: pool),
+    ] of Arrow::ColumnArray
   )
 
   {schema, Querious::MemoryTable.new(schema, [batch])}
 end
 
 private def make_changelog_batch(
-  schema : Querious::Columnar::Schema,
-  pool : Querious::Columnar::MemoryPool,
+  schema : Arrow::Schema,
+  pool : Arrow::MemoryPool,
   regions : Array(String),
   amounts : Array(Float64),
   ops : Array(Querious::ChangelogOp)? = nil,
-) : Querious::Columnar::RecordBatch
-  ops_arr = ops ? Querious::Columnar::Int8Array.from_values(ops.map(&.value), pool: pool) : nil
-  Querious::Columnar::RecordBatch.new(
+) : Arrow::RecordBatch
+  ops_arr = ops ? Arrow::Int8Array.from_values(ops.map(&.value), pool: pool) : nil
+  Arrow::RecordBatch.new(
     schema,
     [
-      Querious::Columnar::Utf8ViewArray.from_values(regions, pool: pool),
-      Querious::Columnar::Float64Array.from_values(amounts, pool: pool),
-    ] of Querious::Columnar::ColumnArray,
+      Arrow::Utf8ViewArray.from_values(regions, pool: pool),
+      Arrow::Float64Array.from_values(amounts, pool: pool),
+    ] of Arrow::ColumnArray,
     nil,
     nil,
     ops_arr
@@ -65,9 +65,9 @@ private def with_server(
 end
 
 describe Querious::HttpApi::Server do
-  orders_schema = Querious::Columnar::Schema.new([
-    Querious::Columnar::Field.new("region", Querious::Columnar::DataType.utf8_view, nullable: false),
-    Querious::Columnar::Field.new("amount", Querious::Columnar::DataType.float64, nullable: false),
+  orders_schema = Arrow::Schema.new([
+    Arrow::Field.new("region", Arrow::DataType.utf8_view, nullable: false),
+    Arrow::Field.new("amount", Arrow::DataType.float64, nullable: false),
   ])
 
   it "serves GET /health, GET /v1/tables, and enforces optional Bearer token auth" do
@@ -196,7 +196,7 @@ describe Querious::HttpApi::Server do
             "3,Gizmo,,true",
           ])
 
-          # 4. Official Apache Arrow IPC Stream via Accept header, decoded directly with ArrowIpc.decode_stream
+          # 4. Official Apache Arrow IPC Stream via Accept header, decoded directly with Arrow::IPC.decode_stream
           arrow_res = HTTP::Client.post(
             "#{server.base_url}/v1/sql",
             headers: HTTP::Headers{
@@ -208,17 +208,17 @@ describe Querious::HttpApi::Server do
           arrow_res.status_code.should eq(200)
           arrow_res.content_type.should eq("application/vnd.apache.arrow.stream")
 
-          decoded_schema, decoded_batches = Querious::ArrowIpc.decode_stream(arrow_res.body.to_slice, pool)
+          decoded_schema, decoded_batches = Arrow::IPC.decode_stream(arrow_res.body.to_slice, pool)
           begin
             decoded_schema.fields.map(&.name).should eq(["id", "name", "price", "active"])
             total_rows = decoded_batches.sum(&.row_count)
             total_rows.should eq(3)
 
             b = decoded_batches[0]
-            ids = b["id"].as(Querious::Columnar::Int64Array)
-            names = b["name"].as(Querious::Columnar::Utf8ViewArray)
-            prices = b["price"].as(Querious::Columnar::Float64Array)
-            actives = b["active"].as(Querious::Columnar::BooleanArray)
+            ids = b["id"].as(Arrow::Int64Array)
+            names = b["name"].as(Arrow::Utf8ViewArray)
+            prices = b["price"].as(Arrow::Float64Array)
+            actives = b["active"].as(Arrow::BooleanArray)
 
             [ids[0], ids[1], ids[2]].should eq([1_i64, 2_i64, 3_i64])
             [names[0], names[1], names[2]].should eq(["Widget", "Gadget", "Gizmo"])
@@ -237,7 +237,7 @@ describe Querious::HttpApi::Server do
             body: {"sql" => "SELECT id, name FROM products WHERE id < 0", "format" => "arrow"}.to_json
           )
           empty_res.status_code.should eq(200)
-          empty_schema, empty_batches = Querious::ArrowIpc.decode_stream(empty_res.body.to_slice, pool)
+          empty_schema, empty_batches = Arrow::IPC.decode_stream(empty_res.body.to_slice, pool)
           begin
             empty_schema.fields.map(&.name).should eq(["id", "name"])
             empty_batches.sum(&.row_count).should eq(0)
@@ -378,7 +378,7 @@ describe Querious::HttpApi::Server do
       ch.close
       producer_done.receive?
       while (queued = ch.receive?)
-        queued.release if queued.is_a?(Querious::Columnar::RecordBatch)
+        queued.release if queued.is_a?(Arrow::RecordBatch)
       end
     end
   end
@@ -469,7 +469,7 @@ describe Querious::HttpApi::Server do
       live_ch.close
       producer_done.receive?
       while (queued = live_ch.receive?)
-        queued.release if queued.is_a?(Querious::Columnar::RecordBatch)
+        queued.release if queued.is_a?(Arrow::RecordBatch)
       end
     end
   end
