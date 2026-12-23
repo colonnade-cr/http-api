@@ -142,7 +142,7 @@ module HttpApiBench
       results << measure("http_sql_arrow_10k_rows", 10_000_i64, "rows/s", warmup: 2, iterations: 10) do
         res = client.post("/v1/sql", headers: arrow_headers, body: sql)
         raise "HTTP error: #{res.status_code}" unless res.status_code == 200
-        _sch, batches = Querious::ArrowIpc.decode_stream(res.body.to_slice, pool)
+        _sch, batches = Arrow::IPC.decode_stream(res.body.to_slice, pool)
         begin
           rows = batches.sum(&.row_count)
           raise "Unexpected Arrow row count: #{rows}" unless rows == 10_000
