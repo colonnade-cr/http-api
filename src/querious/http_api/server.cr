@@ -12,14 +12,30 @@ require "arrow-ipc"
 require "querious-otel"
 
 module Querious
+  # Hardened HTTP, Server-Sent Events (SSE), WebSocket, and PromQL/Grafana
+  # SQL query and streaming API gateway over Crystal's stdlib `HTTP::Server`.
+  #
+  # ```
+  # require "querious-http-api"
+  #
+  # session = Querious::Session.new
+  # server = Querious::HttpApi::Server.new(session, host: "127.0.0.1", port: 0)
+  # bound_port = server.start
+  # puts "Listening on http://127.0.0.1:#{bound_port}"
+  # server.stop
+  # ```
   module HttpApi
     VERSION = "0.1.0"
 
     # Supported output encodings for `POST /v1/sql`.
     enum OutputFormat : UInt8
+      # JSON object containing column metadata and row arrays (`application/json`).
       Json
+      # Newline-delimited JSON objects (`application/x-ndjson`).
       Ndjson
+      # RFC 4180 CSV with header row (`text/csv`).
       Csv
+      # Apache Arrow IPC Stream (`application/vnd.apache.arrow.stream`).
       ArrowStream
     end
 
@@ -87,6 +103,18 @@ module Querious
     # - `GET /v1/ws?sql=...` -> WebSocket live rows / `EMIT CHANGES` deltas with ping/pong heartbeats
     # - `GET|POST /api/v1/query`, `/api/v1/query_range`, `/api/v1/labels`, `/api/v1/label/:name/values`, `/api/v1/series` -> PromQL/Grafana API
     # - `POST /api/v1/write` -> Prometheus Remote-Write (Snappy Protobuf) ingestion
+    #
+    # ```
+    # session = Querious::Session.new
+    # server = Querious::HttpApi::Server.new(
+    #   session,
+    #   host: "127.0.0.1",
+    #   port: 8080,
+    #   auth_token: ENV["QUERIOUS_API_TOKEN"]?,
+    # )
+    # server.start
+    # server.stop
+    # ```
     class Server
       DEFAULT_MAX_BODY_BYTES         = 16_i64 * 1024_i64 * 1024_i64
       DEFAULT_MAX_DECOMPRESSED_BYTES = 64_i64 * 1024_i64 * 1024_i64
@@ -149,18 +177,22 @@ module Querious
         @promql_handler = Otel::PromQL::HttpApiHandler.new(prom_engine)
       end
 
+      # Returns the bound TCP port (or configured port before `#start`).
       def port : Int32
         @bound_port > 0 ? @bound_port : @configured_port
       end
 
+      # Returns `"https"` if an `OpenSSL::SSL::Context::Server` is configured, else `"http"`.
       def scheme : String
         @ssl_context ? "https" : "http"
       end
 
+      # Returns the full `http(s)://host:port` base URL of the server.
       def base_url : String
         "#{scheme}://#{@host}:#{port}"
       end
 
+      # Returns `true` while the server accept loop is running and not yet stopped.
       def running? : Bool
         @running.get && !@stopped.get
       end

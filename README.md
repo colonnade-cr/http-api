@@ -1,13 +1,13 @@
 # querious-http-api
 
-HTTP, Server-Sent Events (SSE), and WebSocket SQL query and streaming API server for Querious—providing a production REST/streaming HTTP gateway (analogous to ClickHouse HTTP / DuckDB/DataFusion HTTP API servers) with JSON, NDJSON, CSV, and Apache Arrow IPC Stream response formats plus live `EMIT CHANGES` delta streaming.
+HTTP, Server-Sent Events (SSE), and WebSocket SQL query and streaming API server for Querious—providing a production REST/streaming HTTP gateway (analogous to ClickHouse HTTP / DuckDB/DataFusion HTTP API servers) with JSON, NDJSON, CSV, and Apache Arrow IPC Stream response formats plus live `EMIT CHANGES` delta streaming and PromQL/Grafana endpoints.
 
 ## Features
 
-- **Multi-format SQL query endpoint (`POST /v1/sql`):** Negotiates JSON, NDJSON, CSV, and Apache Arrow IPC Stream responses (`querious-arrow-ipc`) with bounded body/decompression limits and configurable query timeouts.
-- **Live streaming via SSE & WebSocket:** Streams continuous queries and `EMIT CHANGES` changelog deltas (`+I`/`-U`/`+U`/`-D`) over Server-Sent Events (with automatic keepalives) and WebSockets with clean cancellation on disconnect.
+- **Multi-format SQL query endpoint (`POST /v1/sql`):** Negotiates JSON, NDJSON, CSV, and Apache Arrow IPC Stream responses (`arrow-ipc`) with bounded body/decompression limits and configurable query timeouts.
+- **Live streaming via SSE & WebSocket:** Streams continuous queries and `EMIT CHANGES` changelog deltas (`+I`/`-U`/`+U`/`-D`) over Server-Sent Events (`GET /v1/stream`, with cursor resume and automatic keepalives) and WebSockets (`GET /v1/ws`) with clean cancellation on disconnect.
 - **Security & multi-tenancy:** Built-in Bearer token or pluggable `Querious::Security::AuthProvider`, `QuotaEnforcer`, `UsageMeter`, and optional TLS (`OpenSSL::SSL::Context::Server`).
-- **Built-in observability:** Integrates with `Querious::Metrics::QueryRegistry` and `querious-otel` (`PrometheusExporter`) to expose `/metrics` and health/readiness endpoints.
+- **Built-in observability & PromQL:** Integrates with `Querious::Metrics::QueryRegistry` and `querious-otel` to expose `/health`, `/v1/tables`, `/metrics` (Prometheus exposition), `/api/v1/{query,query_range,labels,series}`, and `/api/v1/write` (Prometheus Remote-Write).
 
 ## Installation
 
@@ -20,7 +20,7 @@ dependencies:
     branch: main
 ```
 
-**Native prerequisites:** `libzstd-dev`, `pkg-config`, and `libssl-dev` (via `querious-connectors`, `querious-otel`, and `querious-metrics`).
+**Native prerequisites:** `libzstd-dev`, `pkg-config`, `libssl-dev`, and the Rust toolchain (`cargo` / `rustc`) via `querious-engine`, `querious-connectors`, `querious-otel`, and `querious-metrics`.
 
 ## Quick Example
 
@@ -47,3 +47,7 @@ crystal spec
 crystal spec -Dexecution_context
 crystal run --release -Dexecution_context bench/benchmark.cr
 ```
+
+## License
+
+MIT — see [LICENSE](LICENSE).
