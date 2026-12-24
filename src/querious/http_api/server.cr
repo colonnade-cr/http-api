@@ -25,6 +25,7 @@ module Querious
   # server.stop
   # ```
   module HttpApi
+    # Semantic version of the `querious-http-api` server implementation.
     VERSION = "0.1.0"
 
     # Supported output encodings for `POST /v1/sql`.
@@ -116,24 +117,42 @@ module Querious
     # server.stop
     # ```
     class Server
-      DEFAULT_MAX_BODY_BYTES         = 16_i64 * 1024_i64 * 1024_i64
+      # Default maximum raw HTTP request body size accepted by endpoints (16 MiB).
+      DEFAULT_MAX_BODY_BYTES = 16_i64 * 1024_i64 * 1024_i64
+      # Default maximum decompressed request payload size allowed for compressed uploads (64 MiB).
       DEFAULT_MAX_DECOMPRESSED_BYTES = 64_i64 * 1024_i64 * 1024_i64
 
+      # Underlying Querious SQL `Session` used to plan and execute queries.
       getter session : Querious::Session
+      # Network host address to bind the HTTP/HTTPS listener to.
       getter host : String
+      # Query metrics registry exposed via `GET /metrics`.
       getter registry : Metrics::QueryRegistry
+      # Optional static bearer token required on protected endpoints.
       getter auth_token : String?
+      # Optional pluggable authentication provider for multi-tenant request verification.
       getter auth_provider : Security::AuthProvider?
+      # Optional per-tenant query quota enforcer.
       getter quota_enforcer : Security::QuotaEnforcer?
+      # Optional usage meter recording billed query metrics for Prometheus exposition.
       getter usage_meter : Security::UsageMeter?
+      # Optional TLS server context; when present the server listens over HTTPS.
       getter ssl_context : OpenSSL::SSL::Context::Server?
+      # Maximum accepted raw HTTP request body size in bytes.
       getter max_body_bytes : Int64
+      # Maximum accepted decompressed payload size in bytes.
       getter max_decompressed_bytes : Int64
+      # Optional default execution timeout applied to SQL queries.
       getter query_timeout : Time::Span?
+      # Interval between SSE `: keepalive` heartbeat comments on `/v1/stream`.
       getter sse_keepalive_interval : Time::Span
+      # Interval between WebSocket ping frames on `/v1/ws`.
       getter ws_ping_interval : Time::Span
+      # Table name queried by the embedded PromQL engine for metrics data.
       getter metrics_table : String
+      # Optional OpenTelemetry ingest hub wired to `POST /api/v1/write`.
       getter otel_hub : Otel::OtelIngestHub?
+      # Optional series store used for PromQL label and series metadata lookups.
       getter series_store : Otel::SeriesStore?
 
       @configured_port : Int32
@@ -147,6 +166,20 @@ module Querious
       @active_streams = [] of ActiveStream
       @query_seq = Atomic(Int64).new(0_i64)
 
+      # Creates a new HTTP/SSE/WebSocket/PromQL API server wrapping `session`.
+      #
+      # Pass `port: 0` to bind an ephemeral OS-assigned port, then inspect
+      # `#port` or `#base_url` after calling `#start`.
+      #
+      # ```
+      # session = Querious::Session.new
+      # server = Querious::HttpApi::Server.new(
+      #   session,
+      #   host: "127.0.0.1",
+      #   port: 0,
+      #   query_timeout: 30.seconds,
+      # )
+      # ```
       def initialize(
         @session : Querious::Session,
         @host : String = "127.0.0.1",
