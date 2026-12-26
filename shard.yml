@@ -19,7 +19,7 @@ dependencies:
     branch: main
   arrow-ipc:
     github: arrow-cr/arrow-ipc
-    branch: main
+    version: ~> 1.0.0
   querious-otel:
     github: querious-cr/otel
     branch: main
