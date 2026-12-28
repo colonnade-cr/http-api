@@ -2,7 +2,7 @@ require "file_utils"
 require "json"
 require "process"
 require "uri"
-require "../src/querious-http-api"
+require "../src/colonnade-http-api"
 
 record CurlResponse,
   status : Int32,
@@ -17,8 +17,8 @@ def curl_request(
   body : String? = nil,
   out_file : String? = nil,
 ) : CurlResponse
-  header_file = File.tempname("querious_http_hdr")
-  body_file = out_file || File.tempname("querious_http_body")
+  header_file = File.tempname("colonnade_http_hdr")
+  body_file = out_file || File.tempname("colonnade_http_body")
 
   args = [
     "-sS",
@@ -122,11 +122,11 @@ end
 curl_bin = Process.find_executable("curl") || raise "curl binary not found in PATH"
 duckdb_bin = Process.find_executable("duckdb") || raise "duckdb binary not found in PATH"
 
-puts "=== querious-http-api Live External Wire Validation (curl + DuckDB) ==="
+puts "=== colonnade-http-api Live External Wire Validation (curl + DuckDB) ==="
 puts "  curl:   #{curl_bin}"
 puts "  DuckDB: #{duckdb_bin}"
 
-work_dir = File.tempname("querious_http_api_interop")
+work_dir = File.tempname("colonnade_http_api_interop")
 Dir.mkdir_p(work_dir)
 
 pool = Arrow::MemoryPool.new
@@ -134,7 +134,7 @@ auth_token = "interop-secret-token-42"
 auth_headers = {"Authorization" => "Bearer #{auth_token}"}
 
 begin
-  session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+  session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
 
   # Deterministic test table `orders` (10 rows, including NULLs, booleans, floats, strings)
   orders_rows = [
@@ -170,7 +170,7 @@ begin
 
   orders_tbl = session.register_batches("orders", orders_schema, [orders_batch])
 
-  server = Querious::HttpApi::Server.new(
+  server = Colonnade::HttpApi::Server.new(
     session,
     host: "127.0.0.1",
     port: 0,
@@ -197,7 +197,7 @@ begin
     assert_true("GET /health content-type", r_health.headers["content-type"]?.try(&.starts_with?("application/json")) == true)
     health_json = JSON.parse(String.new(r_health.body))
     assert_eq("GET /health status field", health_json["status"].as_s, "ok")
-    assert_eq("GET /health version field", health_json["version"].as_s, Querious::HttpApi::VERSION)
+    assert_eq("GET /health version field", health_json["version"].as_s, Colonnade::HttpApi::VERSION)
 
     # ----------------------------------------------------------------
     # 2. Bearer Authentication (401 on missing / wrong token)
@@ -364,7 +364,7 @@ begin
     arrow_qty_sum = 0_i64
     arrow_price_sum = 0.0
     File.open(arrow_path, "rb") do |io|
-      reader = Querious::ArrowIpc::StreamReader.new(io)
+      reader = Colonnade::ArrowIpc::StreamReader.new(io)
       ipc_schema = reader.read_schema
       assert_eq("Arrow IPC schema fields", ipc_schema.fields.map(&.name), ["order_id", "region", "product", "qty", "price", "paid"])
       while batch = reader.read_batch(pool)
@@ -409,7 +409,7 @@ begin
     assert_true("GET /metrics content-type", r_metrics.headers["content-type"]?.try(&.includes?("text/plain")) == true)
     metrics_body = String.new(r_metrics.body)
     assert_true("Prometheus metrics non-empty", metrics_body.bytesize > 0)
-    assert_true("Prometheus metrics contains querious_", metrics_body.includes?("querious_"))
+    assert_true("Prometheus metrics contains colonnade_", metrics_body.includes?("colonnade_"))
 
     # ----------------------------------------------------------------
     # 10. Error Handling (400 / 404 / 405) & Post-Error Server Health
@@ -470,4 +470,4 @@ ensure
   FileUtils.rm_rf(work_dir)
 end
 
-puts "PASS: querious-http-api live curl + DuckDB wire validation succeeded!"
+puts "PASS: colonnade-http-api live curl + DuckDB wire validation succeeded!"

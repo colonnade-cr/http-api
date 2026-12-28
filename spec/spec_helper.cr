@@ -2,7 +2,7 @@ require "spec"
 require "http/client"
 require "http/web_socket"
 require "uri"
-require "../src/querious-http-api"
+require "../src/colonnade-http-api"
 
 def with_checked_pool(limit_bytes : Int64? = nil, &block : Arrow::MemoryPool ->)
   pool = Arrow::MemoryPool.new(limit_bytes: limit_bytes)

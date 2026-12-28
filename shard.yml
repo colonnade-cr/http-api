@@ -1,25 +1,25 @@
-name: querious-http-api
+name: colonnade-http-api
 version: 0.1.0
 authors:
   - Stephen Belanger
 description: |
   HTTP, Server-Sent Events (SSE), and WebSocket query & streaming SQL API server
-  (JSON, NDJSON, CSV, Apache Arrow IPC Stream, live EMIT CHANGES deltas, and Prometheus /metrics) for Querious.
+  (JSON, NDJSON, CSV, Apache Arrow IPC Stream, live EMIT CHANGES deltas, and Prometheus /metrics) for Colonnade.
 crystal: '>= 1.22.0'
 license: MIT
 dependencies:
-  querious-engine:
-    github: querious-cr/engine
+  colonnade-engine:
+    github: colonnade-cr/engine
     branch: main
-  querious-metrics:
-    github: querious-cr/metrics
+  colonnade-metrics:
+    github: colonnade-cr/metrics
     branch: main
-  querious-connectors:
-    github: querious-cr/connectors
+  colonnade-connectors:
+    github: colonnade-cr/connectors
     branch: main
   arrow-ipc:
     github: arrow-cr/arrow-ipc
     version: ~> 1.0.0
-  querious-otel:
-    github: querious-cr/otel
+  colonnade-otel:
+    github: colonnade-cr/otel
     branch: main

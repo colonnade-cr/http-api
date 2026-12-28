@@ -2,7 +2,7 @@ require "file_utils"
 require "./spec_helper"
 
 private def with_temp_tls_cert(&)
-  dir = File.tempname("querious-tls")
+  dir = File.tempname("colonnade-tls")
   Dir.mkdir_p(dir)
   cert_path = File.join(dir, "cert.pem")
   key_path = File.join(dir, "key.pem")
@@ -30,40 +30,40 @@ private def with_temp_tls_cert(&)
   end
 end
 
-describe "Hardened Querious::HttpApi::Server" do
+describe "Hardened Colonnade::HttpApi::Server" do
   it "enforces AuthProvider RBAC, QuotaEnforcer 429+Retry-After, max_body_bytes 413, UsageMeter, and Prometheus/Grafana API + Remote-Write" do
     with_checked_pool do |pool|
-      session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
-      store = Querious::Otel::SeriesStore.new
-      hub = Querious::Otel::OtelIngestHub.new(pool: pool, series_store: store)
+      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+      store = Colonnade::Otel::SeriesStore.new
+      hub = Colonnade::Otel::OtelIngestHub.new(pool: pool, series_store: store)
 
-      auth = Querious::Security::AuthProvider.new
-      auth.add_api_key("ingest-tok", "acme", [Querious::Security::Role::Ingest])
-      auth.add_api_key("query-tok", "acme", [Querious::Security::Role::Query])
-      auth.add_api_key("admin-tok", "acme", [Querious::Security::Role::Admin])
+      auth = Colonnade::Security::AuthProvider.new
+      auth.add_api_key("ingest-tok", "acme", [Colonnade::Security::Role::Ingest])
+      auth.add_api_key("query-tok", "acme", [Colonnade::Security::Role::Query])
+      auth.add_api_key("admin-tok", "acme", [Colonnade::Security::Role::Admin])
 
-      quota = Querious::Security::QuotaEnforcer.new(
-        Querious::Security::QuotaConfig.new(max_concurrent_queries: 2)
+      quota = Colonnade::Security::QuotaEnforcer.new(
+        Colonnade::Security::QuotaConfig.new(max_concurrent_queries: 2)
       )
-      meter = Querious::Security::UsageMeter.new
+      meter = Colonnade::Security::UsageMeter.new
 
       base_ms = 1_700_000_000_000_i64
       series = [
-        Querious::Otel::RemoteWriteCodec::PromTimeSeries.new(
+        Colonnade::Otel::RemoteWriteCodec::PromTimeSeries.new(
           labels: {"__name__" => "req_total", "service" => "web"},
           samples: [
-            Querious::Otel::RemoteWriteCodec::PromSample.new(10.0, base_ms),
-            Querious::Otel::RemoteWriteCodec::PromSample.new(70.0, base_ms + 60_000_i64),
+            Colonnade::Otel::RemoteWriteCodec::PromSample.new(10.0, base_ms),
+            Colonnade::Otel::RemoteWriteCodec::PromSample.new(70.0, base_ms + 60_000_i64),
           ],
         ),
       ]
-      rw_payload = Querious::Otel::RemoteWriteCodec.encode(series)
-      points = Querious::Otel::RemoteWriteCodec.decode(rw_payload, tenant_id: "acme")
+      rw_payload = Colonnade::Otel::RemoteWriteCodec.encode(series)
+      points = Colonnade::Otel::RemoteWriteCodec.decode(rw_payload, tenant_id: "acme")
       points.each { |pt| store.record(pt) }
-      metrics_batch = Querious::Otel::OtelBatchEncoder.encode_metrics(points, pool)
-      session.register_batches("otel_metrics", Querious::Otel::METRICS_SCHEMA, [metrics_batch])
+      metrics_batch = Colonnade::Otel::OtelBatchEncoder.encode_metrics(points, pool)
+      session.register_batches("otel_metrics", Colonnade::Otel::METRICS_SCHEMA, [metrics_batch])
 
-      server = Querious::HttpApi::Server.new(
+      server = Colonnade::HttpApi::Server.new(
         session: session,
         host: "127.0.0.1",
         port: 0,
@@ -159,7 +159,7 @@ describe "Hardened Querious::HttpApi::Server" do
         snap.ingested_datapoints.should eq(2_i64)
         snap.query_count.should be >= 5_i64
         prom_metrics = HTTP::Client.get("#{server.base_url}/metrics", headers: HTTP::Headers{"Authorization" => "Bearer query-tok"}).body
-        prom_metrics.should contain(%(querious_tenant_queries_total{tenant="acme"}))
+        prom_metrics.should contain(%(colonnade_tenant_queries_total{tenant="acme"}))
       ensure
         server.stop
         hub.close
@@ -170,7 +170,7 @@ describe "Hardened Querious::HttpApi::Server" do
 
   it "supports SSE Last-Event-ID cursor resume and periodic : keepalive comments" do
     with_checked_pool do |pool|
-      session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
       schema = Arrow::Schema.new([
         Arrow::Field.new("n", Arrow::DataType.int64, nullable: false),
       ])
@@ -180,7 +180,7 @@ describe "Hardened Querious::HttpApi::Server" do
       )
       tbl = session.register_batches("nums", schema, [batch])
 
-      server = Querious::HttpApi::Server.new(
+      server = Colonnade::HttpApi::Server.new(
         session: session,
         host: "127.0.0.1",
         port: 0,
@@ -211,12 +211,12 @@ describe "Hardened Querious::HttpApi::Server" do
         vals.should eq([20_i64, 30_i64])
 
         # Verify `: keepalive` comment arrives on an idle unbounded stream
-        ch = Channel(Querious::StreamMessage).new(2)
+        ch = Channel(Colonnade::StreamMessage).new(2)
         session.register_stream("idle_nums", schema, ch)
         saw_keepalive = false
         spawn do
           sleep 75.milliseconds
-          ch.send(Querious::EndOfStream.new)
+          ch.send(Colonnade::EndOfStream.new)
         end
         res2 = HTTP::Client.get("#{server.base_url}/v1/stream?sql=#{URI.encode_www_form("SELECT n FROM idle_nums")}")
         saw_keepalive = res2.body.includes?(": keepalive")
@@ -232,8 +232,8 @@ describe "Hardened Querious::HttpApi::Server" do
   it "serves HTTPS over TLS when ssl_context is configured" do
     with_temp_tls_cert do |server_ctx, client_ctx|
       with_checked_pool do |pool|
-        session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
-        server = Querious::HttpApi::Server.new(
+        session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+        server = Colonnade::HttpApi::Server.new(
           session: session,
           host: "127.0.0.1",
           port: 0,
@@ -260,13 +260,13 @@ describe "Hardened Querious::HttpApi::Server" do
 
   it "isolates multi-tenant PromQL queries via authenticated tenant_id and enforces per-query TaskContext memory & scan-byte budgets" do
     with_checked_pool do |pool|
-      runtime = Querious::RuntimeEnv.default_parallel(memory_pool: pool)
-      session = Querious::Session.new(runtime)
-      store = Querious::Otel::SeriesStore.new
+      runtime = Colonnade::RuntimeEnv.default_parallel(memory_pool: pool)
+      session = Colonnade::Session.new(runtime)
+      store = Colonnade::Otel::SeriesStore.new
 
-      auth = Querious::Security::AuthProvider.new
-      auth.add_api_key("acme-tok", "acme", [Querious::Security::Role::Query])
-      auth.add_api_key("beta-tok", "beta", [Querious::Security::Role::Query])
+      auth = Colonnade::Security::AuthProvider.new
+      auth.add_api_key("acme-tok", "acme", [Colonnade::Security::Role::Query])
+      auth.add_api_key("beta-tok", "beta", [Colonnade::Security::Role::Query])
 
       # Populate multi-tenant metrics table with tenant_id column
       base_ns = 1_700_000_000_000_000_000_i64
@@ -281,7 +281,7 @@ describe "Hardened Querious::HttpApi::Server" do
         Arrow::Field.new("tenant_id", Arrow::DataType.utf8_view, nullable: false),
       ])
 
-      pt_acme = Querious::Otel::OtelMetricPoint.new(
+      pt_acme = Colonnade::Otel::OtelMetricPoint.new(
         time_unix_nano: base_ns,
         service_name: "acme-api",
         name: "req_count",
@@ -290,7 +290,7 @@ describe "Hardened Querious::HttpApi::Server" do
         attributes_json: %({"env":"acme-prod"}),
         tenant_id: "acme",
       )
-      pt_beta = Querious::Otel::OtelMetricPoint.new(
+      pt_beta = Colonnade::Otel::OtelMetricPoint.new(
         time_unix_nano: base_ns,
         service_name: "beta-api",
         name: "req_count",
@@ -336,14 +336,14 @@ describe "Hardened Querious::HttpApi::Server" do
       # Global pool now uses > 64KB; set acme's per-query memory limit to 32KB (32_768 bytes)
       # and scan limit to 10_000 bytes!
       pool.used_bytes.should be > 65_536_i64
-      quota = Querious::Security::QuotaEnforcer.new(
-        Querious::Security::QuotaConfig.new(
+      quota = Colonnade::Security::QuotaEnforcer.new(
+        Colonnade::Security::QuotaConfig.new(
           max_query_memory_bytes: 32_768_i64,
           max_query_scan_bytes: 10_000_i64,
         )
       )
 
-      server = Querious::HttpApi::Server.new(
+      server = Colonnade::HttpApi::Server.new(
         session: session,
         host: "127.0.0.1",
         port: 0,

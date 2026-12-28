@@ -2,7 +2,7 @@ require "./spec_helper"
 
 private def make_products_table(
   pool : Arrow::MemoryPool,
-) : {Arrow::Schema, Querious::MemoryTable}
+) : {Arrow::Schema, Colonnade::MemoryTable}
   schema = Arrow::Schema.new([
     Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
     Arrow::Field.new("name", Arrow::DataType.utf8_view, nullable: false),
@@ -20,7 +20,7 @@ private def make_products_table(
     ] of Arrow::ColumnArray
   )
 
-  {schema, Querious::MemoryTable.new(schema, [batch])}
+  {schema, Colonnade::MemoryTable.new(schema, [batch])}
 end
 
 private def make_changelog_batch(
@@ -28,7 +28,7 @@ private def make_changelog_batch(
   pool : Arrow::MemoryPool,
   regions : Array(String),
   amounts : Array(Float64),
-  ops : Array(Querious::ChangelogOp)? = nil,
+  ops : Array(Colonnade::ChangelogOp)? = nil,
 ) : Arrow::RecordBatch
   ops_arr = ops ? Arrow::Int8Array.from_values(ops.map(&.value), pool: pool) : nil
   Arrow::RecordBatch.new(
@@ -44,12 +44,12 @@ private def make_changelog_batch(
 end
 
 private def with_server(
-  session : Querious::Session,
-  registry : Querious::Metrics::QueryRegistry = Querious::Metrics::QueryRegistry.new,
+  session : Colonnade::Session,
+  registry : Colonnade::Metrics::QueryRegistry = Colonnade::Metrics::QueryRegistry.new,
   auth_token : String? = nil,
   &
 )
-  server = Querious::HttpApi::Server.new(
+  server = Colonnade::HttpApi::Server.new(
     session: session,
     host: "127.0.0.1",
     port: 0,
@@ -64,7 +64,7 @@ private def with_server(
   end
 end
 
-describe Querious::HttpApi::Server do
+describe Colonnade::HttpApi::Server do
   orders_schema = Arrow::Schema.new([
     Arrow::Field.new("region", Arrow::DataType.utf8_view, nullable: false),
     Arrow::Field.new("amount", Arrow::DataType.float64, nullable: false),
@@ -72,11 +72,11 @@ describe Querious::HttpApi::Server do
 
   it "serves GET /health, GET /v1/tables, and enforces optional Bearer token auth" do
     with_checked_pool do |pool|
-      session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
       _, products_table = make_products_table(pool)
       session.register_table("products", products_table)
 
-      ch = Channel(Querious::StreamMessage).new(4)
+      ch = Channel(Colonnade::StreamMessage).new(4)
       session.register_stream("orders", orders_schema, ch)
 
       begin
@@ -116,7 +116,7 @@ describe Querious::HttpApi::Server do
           tables.size.should eq(2)
 
           orders_meta = tables.find! { |t| t["name"].as_s == "orders" }
-          orders_meta["catalog"].as_s.should eq("querious")
+          orders_meta["catalog"].as_s.should eq("colonnade")
           orders_meta["schema"].as_s.should eq("public")
           orders_meta["boundedness"].as_s.should eq("Unbounded")
           orders_meta["columns"].as_a.map { |c| c["name"].as_s }.should eq(["region", "amount"])
@@ -135,10 +135,10 @@ describe Querious::HttpApi::Server do
 
   it "executes POST /v1/sql in JSON, NDJSON, CSV, and Apache Arrow IPC Stream formats" do
     with_checked_pool do |pool|
-      session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
       _, products_table = make_products_table(pool)
       session.register_table("products", products_table)
-      registry = Querious::Metrics::QueryRegistry.new
+      registry = Colonnade::Metrics::QueryRegistry.new
 
       begin
         with_server(session, registry: registry) do |server|
@@ -257,9 +257,9 @@ describe Querious::HttpApi::Server do
   it "streams live EMIT CHANGES +I, -U, +U, -D deltas and watermarks over SSE GET /v1/stream" do
     with_checked_pool do |pool|
       ctx = Fiber::ExecutionContext::Parallel.new("http-sse-spec", maximum: 2)
-      session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
+      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
 
-      ch = Channel(Querious::StreamMessage).new(16)
+      ch = Channel(Colonnade::StreamMessage).new(16)
       session.register_stream("orders", orders_schema, ch)
 
       ctx.spawn do
@@ -268,12 +268,12 @@ describe Querious::HttpApi::Server do
         # 2. Insert (east, 25.0) -> -U (10.0, 1), +U (35.0, 2)
         ch.send(make_changelog_batch(orders_schema, pool, ["east"], [25.0]))
         # 3. Emit an explicit event-time watermark
-        ch.send(Querious::Watermark.new(1_700_000_000_000_000_000_i64))
+        ch.send(Colonnade::Watermark.new(1_700_000_000_000_000_000_i64))
         # 4. Retract (east, 25.0) -> -U (35.0, 2), +U (10.0, 1)
-        ch.send(make_changelog_batch(orders_schema, pool, ["east"], [25.0], [Querious::ChangelogOp::Delete]))
+        ch.send(make_changelog_batch(orders_schema, pool, ["east"], [25.0], [Colonnade::ChangelogOp::Delete]))
         # 5. Retract (east, 10.0) -> -D (10.0, 1)
-        ch.send(make_changelog_batch(orders_schema, pool, ["east"], [10.0], [Querious::ChangelogOp::Delete]))
-        ch.send(Querious::EndOfStream.new)
+        ch.send(make_changelog_batch(orders_schema, pool, ["east"], [10.0], [Colonnade::ChangelogOp::Delete]))
+        ch.send(Colonnade::EndOfStream.new)
       end
 
       with_server(session) do |server|
@@ -328,9 +328,9 @@ describe Querious::HttpApi::Server do
   it "cancels SSE stream cleanly when HTTP client disconnects early with zero off-GC memory leaks" do
     with_checked_pool do |pool|
       ctx = Fiber::ExecutionContext::Parallel.new("http-sse-cancel-spec", maximum: 2)
-      session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
+      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
 
-      ch = Channel(Querious::StreamMessage).new(8)
+      ch = Channel(Colonnade::StreamMessage).new(8)
       session.register_stream("live_sse_orders", orders_schema, ch)
 
       producer_done = Channel(Nil).new(1)
@@ -386,17 +386,17 @@ describe Querious::HttpApi::Server do
   it "streams live EMIT CHANGES deltas over WebSocket GET /v1/ws and cancels cleanly on disconnect" do
     with_checked_pool do |pool|
       ctx = Fiber::ExecutionContext::Parallel.new("http-ws-spec", maximum: 2)
-      session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
+      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
 
-      ch = Channel(Querious::StreamMessage).new(16)
+      ch = Channel(Colonnade::StreamMessage).new(16)
       session.register_stream("orders", orders_schema, ch)
 
       ctx.spawn do
         ch.send(make_changelog_batch(orders_schema, pool, ["west"], [15.0]))
         ch.send(make_changelog_batch(orders_schema, pool, ["west"], [5.0]))
-        ch.send(make_changelog_batch(orders_schema, pool, ["west"], [5.0], [Querious::ChangelogOp::Delete]))
-        ch.send(make_changelog_batch(orders_schema, pool, ["west"], [15.0], [Querious::ChangelogOp::Delete]))
-        ch.send(Querious::EndOfStream.new)
+        ch.send(make_changelog_batch(orders_schema, pool, ["west"], [5.0], [Colonnade::ChangelogOp::Delete]))
+        ch.send(make_changelog_batch(orders_schema, pool, ["west"], [15.0], [Colonnade::ChangelogOp::Delete]))
+        ch.send(Colonnade::EndOfStream.new)
       end
 
       with_server(session) do |server|
@@ -430,7 +430,7 @@ describe Querious::HttpApi::Server do
       end
 
       # Also test early client close on an unbounded stream (verifies zero off-GC leaks!)
-      live_ch = Channel(Querious::StreamMessage).new(8)
+      live_ch = Channel(Colonnade::StreamMessage).new(8)
       session.register_stream("live_orders", orders_schema, live_ch)
 
       producer_done = Channel(Nil).new(1)
@@ -476,10 +476,10 @@ describe Querious::HttpApi::Server do
 
   it "exposes Prometheus metrics at GET /metrics and returns 400 JSON errors without leaking memory" do
     with_checked_pool do |pool|
-      session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
       _, products_table = make_products_table(pool)
       session.register_table("products", products_table)
-      registry = Querious::Metrics::QueryRegistry.new
+      registry = Colonnade::Metrics::QueryRegistry.new
 
       begin
         with_server(session, registry: registry) do |server|
@@ -530,11 +530,11 @@ describe Querious::HttpApi::Server do
           metrics_res.status_code.should eq(200)
           metrics_res.headers["Content-Type"].should eq("text/plain; version=0.0.4")
           body = metrics_res.body
-          body.should contain("querious_queries_total{state=\"completed\"} 1")
-          body.should contain("querious_queries_total{state=\"failed\"} 2")
-          body.should contain("querious_query_output_rows_total 1")
-          body.should contain("querious_memory_pool_used_bytes")
-          body.should contain("querious_memory_pool_live_allocations")
+          body.should contain("colonnade_queries_total{state=\"completed\"} 1")
+          body.should contain("colonnade_queries_total{state=\"failed\"} 2")
+          body.should contain("colonnade_query_output_rows_total 1")
+          body.should contain("colonnade_memory_pool_used_bytes")
+          body.should contain("colonnade_memory_pool_live_allocations")
         end
       ensure
         products_table.release
