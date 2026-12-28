@@ -1,0 +1,6 @@
+require "colonnade-engine"
+require "colonnade-metrics"
+require "colonnade-connectors"
+require "arrow-ipc"
+require "colonnade-otel"
+require "./colonnade/http_api/server"
