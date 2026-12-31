@@ -5,27 +5,27 @@ require "json"
 require "openssl"
 require "socket"
 require "sync"
-require "colonnade-engine"
-require "colonnade-metrics"
-require "colonnade-connectors"
+require "queryflow-engine"
+require "queryflow-metrics"
+require "queryflow-connectors"
 require "arrow-ipc"
-require "colonnade-otel"
+require "queryflow-otel"
 
-module Colonnade
+module QueryFlow
   # Hardened HTTP, Server-Sent Events (SSE), WebSocket, and PromQL/Grafana
   # SQL query and streaming API gateway over Crystal's stdlib `HTTP::Server`.
   #
   # ```
-  # require "colonnade-http-api"
+  # require "queryflow-http-api"
   #
-  # session = Colonnade::Session.new
-  # server = Colonnade::HttpApi::Server.new(session, host: "127.0.0.1", port: 0)
+  # session = QueryFlow::Session.new
+  # server = QueryFlow::HttpApi::Server.new(session, host: "127.0.0.1", port: 0)
   # bound_port = server.start
   # puts "Listening on http://127.0.0.1:#{bound_port}"
   # server.stop
   # ```
   module HttpApi
-    # Semantic version of the `colonnade-http-api` server implementation.
+    # Semantic version of the `queryflow-http-api` server implementation.
     VERSION = "0.1.0"
 
     # Supported output encodings for `POST /v1/sql`.
@@ -106,12 +106,12 @@ module Colonnade
     # - `POST /api/v1/write` -> Prometheus Remote-Write (Snappy Protobuf) ingestion
     #
     # ```
-    # session = Colonnade::Session.new
-    # server = Colonnade::HttpApi::Server.new(
+    # session = QueryFlow::Session.new
+    # server = QueryFlow::HttpApi::Server.new(
     #   session,
     #   host: "127.0.0.1",
     #   port: 8080,
-    #   auth_token: ENV["COLONNADE_API_TOKEN"]?,
+    #   auth_token: ENV["QUERYFLOW_API_TOKEN"]?,
     # )
     # server.start
     # server.stop
@@ -122,8 +122,8 @@ module Colonnade
       # Default maximum decompressed request payload size allowed for compressed uploads (64 MiB).
       DEFAULT_MAX_DECOMPRESSED_BYTES = 64_i64 * 1024_i64 * 1024_i64
 
-      # Underlying Colonnade SQL `Session` used to plan and execute queries.
-      getter session : Colonnade::Session
+      # Underlying QueryFlow SQL `Session` used to plan and execute queries.
+      getter session : QueryFlow::Session
       # Network host address to bind the HTTP/HTTPS listener to.
       getter host : String
       # Query metrics registry exposed via `GET /metrics`.
@@ -172,8 +172,8 @@ module Colonnade
       # `#port` or `#base_url` after calling `#start`.
       #
       # ```
-      # session = Colonnade::Session.new
-      # server = Colonnade::HttpApi::Server.new(
+      # session = QueryFlow::Session.new
+      # server = QueryFlow::HttpApi::Server.new(
       #   session,
       #   host: "127.0.0.1",
       #   port: 0,
@@ -181,7 +181,7 @@ module Colonnade
       # )
       # ```
       def initialize(
-        @session : Colonnade::Session,
+        @session : QueryFlow::Session,
         @host : String = "127.0.0.1",
         port : Int32 = 0,
         @registry : Metrics::QueryRegistry = Metrics::QueryRegistry.new,
@@ -687,7 +687,7 @@ module Colonnade
               write_json_error(res, HTTP::Status::BAD_REQUEST, ex.message || ex.class.name)
             end
           end
-        rescue ex : Colonnade::Error | SqlParser::Error | Arrow::Error | ArgumentError | KeyError
+        rescue ex : QueryFlow::Error | SqlParser::Error | Arrow::Error | ArgumentError | KeyError
           record_failed_query(query_id, query, started_at_ns, t0, instrumented)
           unless headers_sent
             write_json_error(res, HTTP::Status::BAD_REQUEST, ex.message || ex.class.name)
@@ -713,7 +713,7 @@ module Colonnade
         stream = begin
           logical = @session.sql(sql)
           @session.execute_stream(logical, cancellation)
-        rescue ex : Colonnade::Error | SqlParser::Error | Arrow::Error | ArgumentError | KeyError
+        rescue ex : QueryFlow::Error | SqlParser::Error | Arrow::Error | ArgumentError | KeyError
           write_json_error(res, HTTP::Status::BAD_REQUEST, ex.message || ex.class.name)
           return
         end
@@ -788,7 +788,7 @@ module Colonnade
           @usage_meter.try(&.record_query(tenant_id))
         rescue IO::Error | Socket::Error
           cancellation.cancel
-        rescue ex : Colonnade::Error | SqlParser::Error | Arrow::Error | ArgumentError
+        rescue ex : QueryFlow::Error | SqlParser::Error | Arrow::Error | ArgumentError
           unless cancellation.cancelled?
             begin
               write_mutex.synchronize do
@@ -844,7 +844,7 @@ module Colonnade
         stream = begin
           logical = @session.sql(sql)
           @session.execute_stream(logical, cancellation)
-        rescue ex : Colonnade::Error | SqlParser::Error | Arrow::Error | ArgumentError | KeyError
+        rescue ex : QueryFlow::Error | SqlParser::Error | Arrow::Error | ArgumentError | KeyError
           begin
             ws.send({"event" => "error", "error" => ex.message || ex.class.name}.to_json)
             ws.close(HTTP::WebSocket::CloseCode::NormalClosure, "query error")
@@ -920,7 +920,7 @@ module Colonnade
           rescue IO::Error | Socket::Error
             closed.set(true)
             cancellation.cancel
-          rescue ex : Colonnade::Error | SqlParser::Error | Arrow::Error | ArgumentError
+          rescue ex : QueryFlow::Error | SqlParser::Error | Arrow::Error | ArgumentError
             unless closed.get
               begin
                 ws.send({"event" => "error", "error" => ex.message || ex.class.name}.to_json)
@@ -1015,7 +1015,7 @@ module Colonnade
         rescue ex : Security::QuotaExceededError
           res.headers["Retry-After"] = ex.retry_after_seconds.to_s
           write_json_error(res, HTTP::Status::TOO_MANY_REQUESTS, ex.message || "Quota exceeded")
-        rescue ex : Colonnade::Error | Arrow::Error
+        rescue ex : QueryFlow::Error | Arrow::Error
           write_json_error(res, HTTP::Status::BAD_REQUEST, "Invalid Remote-Write payload: #{ex.message}")
         end
       end

@@ -1,6 +1,6 @@
 require "json"
 require "http/client"
-require "../src/colonnade-http-api"
+require "../src/queryflow-http-api"
 
 module HttpApiBench
   struct BenchResult
@@ -96,7 +96,7 @@ module HttpApiBench
     results = [] of BenchResult
 
     pool = Arrow::MemoryPool.new
-    session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+    session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
 
     schema = Arrow::Schema.new([
       Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
@@ -115,7 +115,7 @@ module HttpApiBench
     ] of Arrow::ColumnArray)
 
     tbl = session.register_batches("events", schema, [batch])
-    server = Colonnade::HttpApi::Server.new(session: session, host: "127.0.0.1", port: 0)
+    server = QueryFlow::HttpApi::Server.new(session: session, host: "127.0.0.1", port: 0)
     server.start
     client = HTTP::Client.new("127.0.0.1", server.port)
 
@@ -156,7 +156,7 @@ module HttpApiBench
       tbl.release
     end
 
-    report = BenchReport.new("colonnade-http-api", results)
+    report = BenchReport.new("queryflow-http-api", results)
     if json_mode
       puts report.to_json
     else

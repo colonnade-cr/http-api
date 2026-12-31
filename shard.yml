@@ -1,25 +1,25 @@
-name: colonnade-http-api
+name: queryflow-http-api
 version: 0.1.0
 authors:
   - Stephen Belanger
 description: |
   HTTP, Server-Sent Events (SSE), and WebSocket query & streaming SQL API server
-  (JSON, NDJSON, CSV, Apache Arrow IPC Stream, live EMIT CHANGES deltas, and Prometheus /metrics) for Colonnade.
+  (JSON, NDJSON, CSV, Apache Arrow IPC Stream, live EMIT CHANGES deltas, and Prometheus /metrics) for QueryFlow.
 crystal: '>= 1.22.0'
 license: MIT
 dependencies:
-  colonnade-engine:
-    github: colonnade-cr/engine
+  queryflow-engine:
+    github: queryflow-cr/engine
     branch: main
-  colonnade-metrics:
-    github: colonnade-cr/metrics
+  queryflow-metrics:
+    github: queryflow-cr/metrics
     branch: main
-  colonnade-connectors:
-    github: colonnade-cr/connectors
+  queryflow-connectors:
+    github: queryflow-cr/connectors
     branch: main
   arrow-ipc:
     github: arrow-cr/arrow-ipc
     version: ~> 1.0.0
-  colonnade-otel:
-    github: colonnade-cr/otel
+  queryflow-otel:
+    github: queryflow-cr/otel
     branch: main
