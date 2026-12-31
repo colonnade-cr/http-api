@@ -2,7 +2,7 @@ require "file_utils"
 require "./spec_helper"
 
 private def with_temp_tls_cert(&)
-  dir = File.tempname("colonnade-tls")
+  dir = File.tempname("queryflow-tls")
   Dir.mkdir_p(dir)
   cert_path = File.join(dir, "cert.pem")
   key_path = File.join(dir, "key.pem")
@@ -30,40 +30,40 @@ private def with_temp_tls_cert(&)
   end
 end
 
-describe "Hardened Colonnade::HttpApi::Server" do
+describe "Hardened QueryFlow::HttpApi::Server" do
   it "enforces AuthProvider RBAC, QuotaEnforcer 429+Retry-After, max_body_bytes 413, UsageMeter, and Prometheus/Grafana API + Remote-Write" do
     with_checked_pool do |pool|
-      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
-      store = Colonnade::Otel::SeriesStore.new
-      hub = Colonnade::Otel::OtelIngestHub.new(pool: pool, series_store: store)
+      session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
+      store = QueryFlow::Otel::SeriesStore.new
+      hub = QueryFlow::Otel::OtelIngestHub.new(pool: pool, series_store: store)
 
-      auth = Colonnade::Security::AuthProvider.new
-      auth.add_api_key("ingest-tok", "acme", [Colonnade::Security::Role::Ingest])
-      auth.add_api_key("query-tok", "acme", [Colonnade::Security::Role::Query])
-      auth.add_api_key("admin-tok", "acme", [Colonnade::Security::Role::Admin])
+      auth = QueryFlow::Security::AuthProvider.new
+      auth.add_api_key("ingest-tok", "acme", [QueryFlow::Security::Role::Ingest])
+      auth.add_api_key("query-tok", "acme", [QueryFlow::Security::Role::Query])
+      auth.add_api_key("admin-tok", "acme", [QueryFlow::Security::Role::Admin])
 
-      quota = Colonnade::Security::QuotaEnforcer.new(
-        Colonnade::Security::QuotaConfig.new(max_concurrent_queries: 2)
+      quota = QueryFlow::Security::QuotaEnforcer.new(
+        QueryFlow::Security::QuotaConfig.new(max_concurrent_queries: 2)
       )
-      meter = Colonnade::Security::UsageMeter.new
+      meter = QueryFlow::Security::UsageMeter.new
 
       base_ms = 1_700_000_000_000_i64
       series = [
-        Colonnade::Otel::RemoteWriteCodec::PromTimeSeries.new(
+        QueryFlow::Otel::RemoteWriteCodec::PromTimeSeries.new(
           labels: {"__name__" => "req_total", "service" => "web"},
           samples: [
-            Colonnade::Otel::RemoteWriteCodec::PromSample.new(10.0, base_ms),
-            Colonnade::Otel::RemoteWriteCodec::PromSample.new(70.0, base_ms + 60_000_i64),
+            QueryFlow::Otel::RemoteWriteCodec::PromSample.new(10.0, base_ms),
+            QueryFlow::Otel::RemoteWriteCodec::PromSample.new(70.0, base_ms + 60_000_i64),
           ],
         ),
       ]
-      rw_payload = Colonnade::Otel::RemoteWriteCodec.encode(series)
-      points = Colonnade::Otel::RemoteWriteCodec.decode(rw_payload, tenant_id: "acme")
+      rw_payload = QueryFlow::Otel::RemoteWriteCodec.encode(series)
+      points = QueryFlow::Otel::RemoteWriteCodec.decode(rw_payload, tenant_id: "acme")
       points.each { |pt| store.record(pt) }
-      metrics_batch = Colonnade::Otel::OtelBatchEncoder.encode_metrics(points, pool)
-      session.register_batches("otel_metrics", Colonnade::Otel::METRICS_SCHEMA, [metrics_batch])
+      metrics_batch = QueryFlow::Otel::OtelBatchEncoder.encode_metrics(points, pool)
+      session.register_batches("otel_metrics", QueryFlow::Otel::METRICS_SCHEMA, [metrics_batch])
 
-      server = Colonnade::HttpApi::Server.new(
+      server = QueryFlow::HttpApi::Server.new(
         session: session,
         host: "127.0.0.1",
         port: 0,
@@ -159,7 +159,7 @@ describe "Hardened Colonnade::HttpApi::Server" do
         snap.ingested_datapoints.should eq(2_i64)
         snap.query_count.should be >= 5_i64
         prom_metrics = HTTP::Client.get("#{server.base_url}/metrics", headers: HTTP::Headers{"Authorization" => "Bearer query-tok"}).body
-        prom_metrics.should contain(%(colonnade_tenant_queries_total{tenant="acme"}))
+        prom_metrics.should contain(%(queryflow_tenant_queries_total{tenant="acme"}))
       ensure
         server.stop
         hub.close
@@ -170,7 +170,7 @@ describe "Hardened Colonnade::HttpApi::Server" do
 
   it "supports SSE Last-Event-ID cursor resume and periodic : keepalive comments" do
     with_checked_pool do |pool|
-      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+      session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
       schema = Arrow::Schema.new([
         Arrow::Field.new("n", Arrow::DataType.int64, nullable: false),
       ])
@@ -180,7 +180,7 @@ describe "Hardened Colonnade::HttpApi::Server" do
       )
       tbl = session.register_batches("nums", schema, [batch])
 
-      server = Colonnade::HttpApi::Server.new(
+      server = QueryFlow::HttpApi::Server.new(
         session: session,
         host: "127.0.0.1",
         port: 0,
@@ -211,12 +211,12 @@ describe "Hardened Colonnade::HttpApi::Server" do
         vals.should eq([20_i64, 30_i64])
 
         # Verify `: keepalive` comment arrives on an idle unbounded stream
-        ch = Channel(Colonnade::StreamMessage).new(2)
+        ch = Channel(QueryFlow::StreamMessage).new(2)
         session.register_stream("idle_nums", schema, ch)
         saw_keepalive = false
         spawn do
           sleep 75.milliseconds
-          ch.send(Colonnade::EndOfStream.new)
+          ch.send(QueryFlow::EndOfStream.new)
         end
         res2 = HTTP::Client.get("#{server.base_url}/v1/stream?sql=#{URI.encode_www_form("SELECT n FROM idle_nums")}")
         saw_keepalive = res2.body.includes?(": keepalive")
@@ -232,8 +232,8 @@ describe "Hardened Colonnade::HttpApi::Server" do
   it "serves HTTPS over TLS when ssl_context is configured" do
     with_temp_tls_cert do |server_ctx, client_ctx|
       with_checked_pool do |pool|
-        session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
-        server = Colonnade::HttpApi::Server.new(
+        session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
+        server = QueryFlow::HttpApi::Server.new(
           session: session,
           host: "127.0.0.1",
           port: 0,
@@ -260,13 +260,13 @@ describe "Hardened Colonnade::HttpApi::Server" do
 
   it "isolates multi-tenant PromQL queries via authenticated tenant_id and enforces per-query TaskContext memory & scan-byte budgets" do
     with_checked_pool do |pool|
-      runtime = Colonnade::RuntimeEnv.default_parallel(memory_pool: pool)
-      session = Colonnade::Session.new(runtime)
-      store = Colonnade::Otel::SeriesStore.new
+      runtime = QueryFlow::RuntimeEnv.default_parallel(memory_pool: pool)
+      session = QueryFlow::Session.new(runtime)
+      store = QueryFlow::Otel::SeriesStore.new
 
-      auth = Colonnade::Security::AuthProvider.new
-      auth.add_api_key("acme-tok", "acme", [Colonnade::Security::Role::Query])
-      auth.add_api_key("beta-tok", "beta", [Colonnade::Security::Role::Query])
+      auth = QueryFlow::Security::AuthProvider.new
+      auth.add_api_key("acme-tok", "acme", [QueryFlow::Security::Role::Query])
+      auth.add_api_key("beta-tok", "beta", [QueryFlow::Security::Role::Query])
 
       # Populate multi-tenant metrics table with tenant_id column
       base_ns = 1_700_000_000_000_000_000_i64
@@ -281,7 +281,7 @@ describe "Hardened Colonnade::HttpApi::Server" do
         Arrow::Field.new("tenant_id", Arrow::DataType.utf8_view, nullable: false),
       ])
 
-      pt_acme = Colonnade::Otel::OtelMetricPoint.new(
+      pt_acme = QueryFlow::Otel::OtelMetricPoint.new(
         time_unix_nano: base_ns,
         service_name: "acme-api",
         name: "req_count",
@@ -290,7 +290,7 @@ describe "Hardened Colonnade::HttpApi::Server" do
         attributes_json: %({"env":"acme-prod"}),
         tenant_id: "acme",
       )
-      pt_beta = Colonnade::Otel::OtelMetricPoint.new(
+      pt_beta = QueryFlow::Otel::OtelMetricPoint.new(
         time_unix_nano: base_ns,
         service_name: "beta-api",
         name: "req_count",
@@ -336,14 +336,14 @@ describe "Hardened Colonnade::HttpApi::Server" do
       # Global pool now uses > 64KB; set acme's per-query memory limit to 32KB (32_768 bytes)
       # and scan limit to 10_000 bytes!
       pool.used_bytes.should be > 65_536_i64
-      quota = Colonnade::Security::QuotaEnforcer.new(
-        Colonnade::Security::QuotaConfig.new(
+      quota = QueryFlow::Security::QuotaEnforcer.new(
+        QueryFlow::Security::QuotaConfig.new(
           max_query_memory_bytes: 32_768_i64,
           max_query_scan_bytes: 10_000_i64,
         )
       )
 
-      server = Colonnade::HttpApi::Server.new(
+      server = QueryFlow::HttpApi::Server.new(
         session: session,
         host: "127.0.0.1",
         port: 0,
